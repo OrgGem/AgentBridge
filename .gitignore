@@ -6,3 +6,5 @@ __pycache__/
 .DS_Store
 *.sock
 *.lock
+/target/
+!/Cargo.lock

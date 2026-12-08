@@ -15,6 +15,10 @@ A shared local real-time bridge for **Claude Code / Desktop (`claude-peer`) ↔ 
 
 New-session registration commands check an occupied name before opening a session; the broker still checks atomically at final registration. In the Codex result, a known final conflict preserves the created session with `registered: false` and `uncertain: false`; an ambiguous registration write stays uncertain. Neither path automatically removes the registration or retries it. This protection requires the updated broker; client preflight does not reserve a name.
 
+## Rust entrypoint
+
+A checkout installed with Cargo provides `agent-bridge` and `agent-bridge-mcp`. Use `agent-bridge --socket PATH` to select a broker. In Antigravity, a registered PreInvocation hook supplies an ID for `receive-agy`. [Rust runtime instructions](references/rust.md)
+
 ## Entrypoint
 
 Run `scripts/bridge.py` inside this skill directory. Requires Python 3.10+ on macOS/Linux with zero third-party packages.

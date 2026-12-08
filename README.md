@@ -13,7 +13,7 @@
   <strong>English</strong> · <a href="docs/ko/README.md">한국어</a>
 </p>
 
-A zero-dependency local real-time bridge for **Claude Code / Desktop (`claude-peer`) ↔ Codex / ChatGPT Desktop (`codex`) ↔ Antigravity IDE / Desktop (`agy`)** and CLI workers (`realtime`/`claude`) on the same machine. Built with Python 3.10+ standard library only over Unix domain sockets.
+A local real-time bridge for **Claude Code / Desktop (`claude-peer`) ↔ Codex / ChatGPT Desktop (`codex`) ↔ Antigravity IDE / Desktop (`agy`)** and CLI workers (`realtime`/`claude`) on the same machine. The Rust runtime and the Python 3.10+ standard-library implementation share the Unix socket protocol. [Rust installation and desktop support](skill/agent-bridge/references/rust.md)
 
 Instead of spawning duplicate CLI processes or trapping agents in polling loops, Agent Bridge pushes messages directly into open live sessions so agents can ask questions, report progress, and hand off work in real time without interrupting in-flight turns.
 
@@ -72,6 +72,10 @@ Claude peer pushes bound the socket write and close wait. `deliver ID --timeout 
 For new correspondence to a pushed route, the broker checks every 30 seconds and can claim one automatic delivery between 60 seconds and one hour after posting. Eligibility requires either an untouched pending message or a guarded claim released before any peer write, plus both original routes still registered. The claim consumes the automatic attempt. A possible write, including any `uncertain` outcome, requires manual reconciliation. Pending messages recorded before this feature have no durable eligibility marker.
 
 The next CLI `send` or `reply` result for the same sender route includes up to 20 `stale_deliveries` with each message's `id` and `state`. This includes pending pushes aged one hour and uncertain pushes one hour after dispatch began (using creation time when the start is unavailable). A CLI delivery timeout returns `id`, `state`, and `timed_out`. The state is sampled from committed broker data immediately after the timeout. When the broker cannot confirm the post or answer the state read, the result uses `unknown`; an unconfirmed post carries the ID proposed before sending.
+
+## Rust runtime
+
+From a Unix checkout, run `cargo install --locked --path .` to install the native CLI, MCP server, deployment tool and provider hooks. The native broker and CLI exchange messages with the Python implementation. The Rust Antigravity adapter delivers through the app's configured PreInvocation hook. [Build, quickstart and adapter setup](skill/agent-bridge/references/rust.md)
 
 ## Installation
 

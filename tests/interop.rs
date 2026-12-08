@@ -1,0 +1,46 @@
+//! Python is a development-time compatibility oracle for the published wire and checkpoint formats.
+#[test]
+fn cli_broker_and_checkpoint_interchange() {
+    let status = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_interop.py"
+        ))
+        .args([
+            env!("CARGO_BIN_EXE_agent-bridge"),
+            env!("CARGO_BIN_EXE_agent-bridge-stop-hook"),
+            env!("CARGO_BIN_EXE_agent-bridge-agy-hook"),
+        ])
+        .status()
+        .expect("Python 3.10+ is required for the interoperability test");
+    assert!(status.success(), "interoperability fixture failed");
+}
+
+#[test]
+fn mcp_facade_python_broker_and_ledger_interchange() {
+    let status = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_mcp_suite.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_agent-bridge-mcp"))
+        .status()
+        .expect("Python 3.10+ is required for the interoperability test");
+    assert!(status.success(), "MCP interoperability fixture failed");
+}
+
+#[test]
+fn codex_observer_reserves_before_writing_and_stops_after_a_lost_reply() {
+    let status = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_observer.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_agent-bridge"))
+        .status()
+        .expect("Python 3.10+ is required for the isolated Desktop fixture");
+    assert!(
+        status.success(),
+        "Codex observer interoperability fixture failed"
+    );
+}

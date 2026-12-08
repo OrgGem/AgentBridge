@@ -1,0 +1,163 @@
+//! Opt-in Antigravity PreInvocation delivery. Only the recipient hook can claim
+//! a message here. The model reads the body separately as peer tool output.
+use super::*;
+use std::time::Duration;
+
+struct Seen {
+    route: Value,
+    at: Instant,
+    model: Option<String>,
+    observed_at: String,
+}
+#[derive(Default)]
+pub(super) struct Hooks {
+    routes: HashMap<(String, String), Seen>,
+}
+
+impl State {
+    pub(super) fn agy_hook_action(&mut self, op: &str, a: &Value) -> Result<Value> {
+        let hooks = &mut self.agy_hooks.routes;
+        hooks.retain(|_, seen| seen.at.elapsed() < Duration::from_secs(86400));
+        if op == "agy-hook-sessions" {
+            let mut rows = Vec::new();
+            for item in self.agy_hooks.routes.values() {
+                let r = &item.route;
+                if self.dropped(r)
+                    || (!a["session"].is_null() && a["session"] != r["session"])
+                    || (!a["cwd"].is_null() && a["cwd"] != r["cwd"])
+                {
+                    continue;
+                }
+                rows.push(json!({"id":r["session"],"provider":"agy","name":r["name"],"project":r["project"],"cwd":r["cwd"],
+                    "model":item.model,"observed_at":item.observed_at,"status":"unknown","runtime_observed":false,
+                    "scope":"last observed Antigravity PreInvocation hook"}));
+            }
+            rows.sort_by(|a, b| b["observed_at"].as_str().cmp(&a["observed_at"].as_str()));
+            return Ok(Value::Array(rows));
+        }
+        if op == "agy-hook-status" {
+            let route = if a.get("id").is_some() {
+                self.message(req(a, "id")?)?["route"].clone()
+            } else {
+                let project = ident(req(a, "project")?)?;
+                let name = ident(req(a, "name")?)?;
+                let session = req(a, "session")?;
+                let cwd = req(a, "cwd")?;
+                if !exact_uuid(session) || !Path::new(cwd).is_absolute() {
+                    return Err("Expected exact session and workspace".into());
+                }
+                let Ok(route) = self.route(project, Some(name), None) else {
+                    return Ok(json!({"registered":false}));
+                };
+                if route["session"] != session || route["cwd"] != cwd {
+                    return Ok(json!({"registered":false}));
+                }
+                route
+            };
+            let key = (
+                req(&route, "project")?.to_owned(),
+                req(&route, "name")?.to_owned(),
+            );
+            let seen = self.agy_hooks.routes.get(&key).filter(|s| {
+                route["transport"] == "agy"
+                    && !self.dropped(&route)
+                    && same(
+                        &s.route,
+                        &route,
+                        &["name", "project", "cwd", "session", "transport"],
+                    )
+            });
+            return Ok(if let Some(s) = seen {
+                json!({"registered":true,"model":s.model})
+            } else {
+                json!({"registered":false})
+            });
+        }
+        let sid = req(a, "session")?;
+        if !exact_uuid(sid) {
+            return Err("Expected the exact Antigravity session UUID".into());
+        }
+        if op == "agy-hook-read" {
+            let id = req(a, "id")?;
+            let m = self.message(id)?.clone();
+            if m["route"]["transport"] != "agy"
+                || m["route"]["session"] != sid
+                || self.dropped(&m["route"])
+            {
+                return Err("No correspondence matches this Antigravity session".into());
+            }
+            if !matches!(
+                m["state"].as_str(),
+                Some("dispatching" | "submitted" | "uncertain" | "received" | "in_progress")
+            ) || m["body_expired"] == true
+                || m.get("close_request").is_some()
+            {
+                return Err("The addressed correspondence is unavailable".into());
+            }
+            let marked = if m["state"] == "submitted" {
+                self.action(&json!({"op":"ack","id":id}))?["state"] == "received"
+            } else {
+                false
+            };
+            return Ok(json!({"message":public(m),"marked_received":marked}));
+        }
+        let name = ident(req(a, "name")?)?;
+        let project = ident(req(a, "project")?)?;
+        let route = self.route(project, Some(name), None)?;
+        if route["transport"] != "agy"
+            || route["session"] != sid
+            || !a["workspaces"].as_array().is_some_and(|paths| {
+                paths.len() <= 128 && paths.iter().any(|path| path == &route["cwd"])
+            })
+        {
+            return Err(
+                "Hook does not match the registered Antigravity session and workspace".into(),
+            );
+        }
+        let key = (project.to_owned(), name.to_owned());
+        let hooks = &mut self.agy_hooks.routes;
+        if hooks.len() >= 256
+            && !hooks.contains_key(&key)
+            && let Some(oldest) = hooks
+                .iter()
+                .min_by_key(|(_, s)| s.at)
+                .map(|(k, _)| k.clone())
+        {
+            hooks.remove(&oldest);
+        }
+        hooks.insert(
+            key,
+            Seen {
+                route: route.clone(),
+                at: Instant::now(),
+                observed_at: now(),
+                model: a["model"]
+                    .as_str()
+                    .filter(|s| crate::hook::printable(s, 256))
+                    .map(str::to_owned),
+            },
+        );
+        let Some(id) = self
+            .mail
+            .messages
+            .values()
+            .find(|m| {
+                m["state"] == "pending"
+                    && m.get("close_request").is_none()
+                    && m["body_expired"] != true
+                    && same(
+                        &m["route"],
+                        &route,
+                        &["project", "name", "cwd", "session", "transport"],
+                    )
+                    && !self.dropped(&m["route"])
+            })
+            .and_then(|m| m["id"].as_str())
+            .map(str::to_owned)
+        else {
+            return Ok(Value::Null);
+        };
+        self.action(&json!({"op":"claim","id":id}))?;
+        Ok(json!({"id":id,"session":sid}))
+    }
+}

@@ -6,6 +6,10 @@
 
 브로커는 소유자 전용 라우팅 파일(`routes.json`)과 상한이 있는 우편 체크포인트(`correspondence.json`)를 쓴다. 재시작하면 받아 둔 메시지와 전달 상태를 복원하되 전달을 재생하지 않는다. 자격 증명·서명 토큰·공급자 진단·이벤트 스트림은 메모리에만 둔다. 저장 필드와 손상 복구는 [영문 usage.md의 Correspondence storage (issue #94)](../../skill/agent-bridge/references/usage.md#correspondence-storage-issue-94)를 따른다.
 
+## Rust CLI
+
+`agent-bridge`가 네이티브 CLI와 브로커를 제공하고 `agent-bridge-mcp`가 MCP를 처리한다. Rust의 Antigravity 수신 세션은 PreInvocation 이벤트에서 `agent-bridge-agy-hook`을 실행하고 `receive-agy ID --session UUID`로 본문을 읽는다. [Rust 설치 및 테스트](../../skill/agent-bridge/references/rust.md)
+
 ## 등록 이름 보호
 
 `register`는 `(project, name)`을 보호한다. 다른 transport·세션 UUID·정규화된 작업 경로로 덮어쓰려 하면 `Route name is already in use; use a different name`으로 거절한다. 프로젝트가 다르면 같은 이름을 쓸 수 있다. 동일 바인딩 재시도는 파일을 다시 쓰지 않고 기존 경로를 반환한다. `--executable`을 생략하면 기존 값을 유지하며, 명시적으로 다른 실행 파일을 지정해도 거절한다. 채널과 기존 메시지의 고정 경로는 유지된다.

@@ -17,6 +17,10 @@ metadata:
 
 새 세션 등록 명령은 세션을 열기 전에 이름 점유를 확인하고, 브로커는 최종 등록 시 원자적으로 다시 검사한다. Codex 결과에서 확정된 최종 충돌은 생성된 세션을 보존한 채 `registered: false`, `uncertain: false`로 보고하고, 불명확한 등록 쓰기는 uncertain으로 남긴다. 등록을 자동으로 제거하거나 다시 시도하지 않는다. 이 보호에는 업데이트된 브로커가 필요하며, 클라이언트 사전 확인은 이름 예약이 아니다.
 
+## Rust 실행 경로
+
+Cargo로 설치한 버전은 `agent-bridge`와 `agent-bridge-mcp`를 제공한다. `--socket PATH`로 브로커를 선택한다. Antigravity에서는 등록된 PreInvocation 훅이 알려 준 ID로 `receive-agy`를 실행한다. [Rust 사용 안내](../../skill/agent-bridge/references/rust.md)
+
 ## 실행 경로
 
 이 스킬의 `scripts/bridge.py`가 진입점이다. Python 3.10 이상, macOS/Linux에서 외부 패키지 없이 실행한다.

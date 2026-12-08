@@ -1,0 +1,106 @@
+# Native Rust runtime
+
+Build from a checkout of AgentBridge on Unix using a current stable Rust toolchain. The Linux build was tested with Rust 1.100.1. The Apple Silicon macOS target was cross-checked for compilation. The desktop integration tests use simulated local providers. Cargo installs the CLI, MCP server, deployment tool and two provider hooks in the user's Cargo bin directory. A C compiler is needed for the bundled SQLite and zstd libraries. The installed binaries run without a Python interpreter. The interoperability tests use the Python reference implementation.
+
+```sh
+cargo install --locked --path .
+agent-bridge --help
+agent-bridge-mcp --help
+```
+
+## Try two local participants
+
+Start the broker in one terminal. This example uses a separate socket and private state directory so it can run alongside an existing install.
+
+```sh
+sock="$HOME/.local/share/agent-bridge-demo/bridge.sock"
+agent-bridge --socket "$sock" serve --usage-interval 0
+```
+
+In a second terminal, register the two participants, send a UTF-8 message, and inspect the recipient's inbox.
+
+```sh
+sock="$HOME/.local/share/agent-bridge-demo/bridge.sock"
+agent-bridge --socket "$sock" register writer --project demo --cwd "$PWD"
+agent-bridge --socket "$sock" register reviewer --project demo --cwd "$PWD"
+printf '%s\n' 'Please review the API changes.' |
+  agent-bridge --socket "$sock" send --project demo \
+    --from writer --to reviewer --key review-1 --file -
+agent-bridge --socket "$sock" inbox reviewer --project demo
+```
+
+Copy the message `id` from the result and use it with `reply`, `wait` or `show`. Each command prints JSON. `watch` streams one JSON object per line. Stop the example broker with `agent-bridge --socket "$sock" stop`.
+
+The default socket for both implementations is `~/.local/share/agent-bridge/bridge.sock`. A single broker holds the socket and state locks. The Rust client and Python client use the same JSONL wire format for routing and correspondence. The interoperability test restarts a Python broker as Rust, then as Python, using the same private route and correspondence checkpoints.
+
+## Desktop adapters
+
+| Participant | Native delivery |
+| --- | --- |
+| Claude Code / Desktop | `claude-peer` writes an external peer frame to the registered session's local inbox. The dedicated `claude` transport runs the explicitly registered CLI session in plan mode. |
+| Codex / ChatGPT Desktop | The adapter negotiates support for untrusted tool output with the owner of the exact thread. The macOS queue fallback checks the signed CLI and queue owner and uses an ID-only notification. New native Codex sessions inherit the host's permission settings. Archiving supports a direct operation or a handoff to an operator. |
+| Antigravity App / IDE | The operator configures the official `PreInvocation` hook below. A message stays pending until the addressed session reaches a model invocation. An idle session receives it when its next invocation starts. |
+
+### Configure Antigravity
+
+Register the exact Antigravity conversation and workspace. Use the value returned by the host for `SESSION_UUID`.
+
+```sh
+agent-bridge register editor --project demo --transport agy --session SESSION_UUID --cwd "$PWD"
+```
+
+Add the following named entry to the workspace's `.agents/hooks.json`. Use the installed absolute paths in the hook command if the app's PATH does not include Cargo's bin directory. If the broker uses a custom socket, add `--socket /absolute/path/to/bridge.sock` to the command.
+
+```json
+{
+  "agent-bridge-peer-mail": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-bridge-agy-hook --project demo --name editor",
+        "timeout": 10
+      }
+    ]
+  }
+}
+```
+
+After registration, the first matching invocation enrolls the receiver with the running Rust broker. The hook verifies the provider's conversation ID and workspace, claims at most one pending message and emits a fixed retrieval notice. `agent-bridge receive-agy ID --session SESSION_UUID` returns the peer text as tool output. The result identifies its provenance and authorization. The broker checks the session UUID against the pinned route at retrieval. [Antigravity hook contract](https://antigravity.google/docs/hooks/#preinvocation)
+
+### Codex cooperative stop
+
+`agent-bridge codex-hook install` prints the proposed edit to `hooks.json`. Add `--apply` to install it. The companion binary handles the `PreToolUse` event. `codex-hook status` inspects the installation and `codex-hook uninstall --apply` removes its managed entry.
+
+## MCP
+
+Configure a stdio client to launch `agent-bridge-mcp`. Pass `--socket PATH` for a custom socket. The default profile exposes `bridge_status`. `--phase1-config FILE` selects the private, single-owner stdio profile and its scoped tools. The server supports MCP 2025-11-25, 2025-06-18 and 2025-03-26. The private stdio profile also supports opt-in 2026-07-28 metadata, cancellation and Events. Event subscriptions use macOS Keychain. The private owner configuration, ledger and workspace aliases are described in the MCP reference. [MCP reference](remote-mcp.md)
+
+For a local status endpoint, run `agent-bridge-mcp --http 3000`. The listener binds to `127.0.0.1` and reports the URL ending in `/mcp`.
+
+## Supervised native releases on macOS
+
+For an existing native launchd installation, preview the changes for a commit already on `origin/main` from a clean checkout.
+
+```sh
+agent-bridge-deploy --repo . --commit HEAD --dry-run
+agent-bridge-deploy --help
+```
+
+The deployment tool builds the locked Rust binaries, moves the selected components and records a rollback snapshot. Use `--components cli,broker` to select those two components and `--rollback PATH` to restore a snapshot. Python-based launchd installations use their existing deployment workflow. [Supervised deployment](../../../docs/DEPLOY.md)
+
+## Provider coverage
+
+The Antigravity hook records the workspace and last observed model and delivers on the next invocation. The native adapter currently lacks an API for immediately waking an idle Antigravity session, creating or archiving its UI session, changing its model, or resuming a failed turn. Its public CLI supplies session and usage inventory. Private MCP can also list the signed-in CLI account’s model IDs using `agy --output-format json models`. The integration tests use a simulated account catalog. For a Codex archive, use the native archive operation or the operator handoff. Pending reservations from older brokers can be reconciled once the archive is verified. The Rust CLI does not queue new self-archive instructions. Claude quota reporting uses the local usage cache or an explicit operator report.
+
+## Verification
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked --bins
+python3 tests/native_broker_suite.py target/debug/agent-bridge
+python3 -m unittest discover -s tests -v
+```
+
+The Rust tests exercise the native implementation. The interoperability tests exercise both clients against both brokers, private MCP records across restarts, local provider hooks, and guarded Codex continuation with a simulated provider. The Python suite exercises the reference implementation. Simulated providers use local sockets and disposable identities.

@@ -13,9 +13,13 @@
   <a href="../../README.md">English</a> · <strong>한국어</strong>
 </p>
 
-같은 머신의 **Claude Code / Desktop (`claude-peer`) ↔ Codex / ChatGPT Desktop (`codex`) ↔ Antigravity IDE / Desktop (`agy`)** 및 CLI 참가자(`realtime`/`claude`)가 실시간으로 질문·답변·진행 상황을 주고받는 로컬 브릿지다. Python 3.10+ 표준 라이브러리와 Unix 도메인 소켓만 사용하며 외부 패키지, API 키, 네트워크 포트가 필요 없다.
+같은 머신의 **Claude Code / Desktop (`claude-peer`) ↔ Codex / ChatGPT Desktop (`codex`) ↔ Antigravity IDE / Desktop (`agy`)** 및 CLI 참가자(`realtime`/`claude`)가 실시간으로 질문·답변·진행 상황을 주고받는 로컬 브릿지다. Rust 런타임과 Python 3.10+ 표준 라이브러리 구현은 같은 Unix 도메인 소켓 프로토콜을 사용한다.
 
 별도의 CLI 사본을 중복 실행하거나 라이브 세션을 `watch` 폴링 루프에 가두지 않고, 열려 있는 상대 세션으로 메시지를 직접 push해 진행 중인 작업을 중단하지 않으면서 다자간 협업을 수행한다.
+
+## Rust 런타임
+
+Unix에서 저장소 루트의 `cargo install --locked --path .` 명령으로 CLI, MCP 서버, 배포 도구와 훅을 설치한다. Rust 브로커와 CLI는 기존 Python 버전과 메시지를 주고받을 수 있다. Antigravity는 등록된 세션의 `PreInvocation` 훅에서 다음 모델 호출 시 메시지 ID를 받고 도구 출력으로 본문을 읽는다. [설치 및 설정 예제](../../skill/agent-bridge/references/rust.md)
 
 ## 등록 이름 보호
 

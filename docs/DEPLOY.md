@@ -1,5 +1,7 @@
 # Deploying a supervised install
 
+The Rust release includes `agent-bridge-deploy` for existing native launchd installations. Its releases store the executables in the skill’s `skill/agent-bridge/bin/` directory. Preview a deployment with `agent-bridge-deploy --repo . --commit HEAD --dry-run`. [Rust runtime and deployment](../skill/agent-bridge/references/rust.md)
+
 This is the procedure for moving a machine that runs Agent Bridge under `launchd` to a new
 commit. `tools/deploy.py` performs it. Run the script from a clean checkout; do not do the
 steps by hand.

@@ -6,6 +6,10 @@ A local CLI for real-time peer-to-peer correspondence across AI coding agents. R
 
 The broker keeps owner-private routing in `routes.json` and bounded correspondence in `correspondence.json`. Restart restores captured messages and delivery state without replaying delivery. Credentials, signed tokens, provider diagnostics and event streams remain in memory. See [correspondence storage](#correspondence-storage-issue-94).
 
+## Rust CLI
+
+`agent-bridge` is the native CLI and broker. `agent-bridge-mcp` serves MCP. The Rust AgY receiver uses `agent-bridge-agy-hook` with the host's PreInvocation event and retrieves peer tool output through `receive-agy ID --session UUID`. [Install and test the Rust runtime](rust.md)
+
 ## Registration ownership
 
 `register` protects each `(project, name)`: another transport, session UUID or canonical workspace is refused with `Route name is already in use; use a different name`. Same names in different projects are independent. Exact-binding retries return the existing route without rewriting it. An omitted `--executable` preserves the old value; an explicitly different executable is also refused. Existing channels and message routes stay pinned.
