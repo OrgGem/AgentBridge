@@ -190,6 +190,8 @@ impl Hub {
 }
 struct Shared {
     hub: Mutex<Hub>,
+    // Never take the hub lock while holding this snapshot lock.
+    committed_ping: Mutex<Value>,
     changed: Condvar,
     instance: String,
 }
@@ -199,13 +201,35 @@ impl Shared {
             .lock()
             .map_err(|_| "Broker state unavailable".into())
     }
+    fn ping(&self) -> Result<Value> {
+        match self.hub.try_lock() {
+            Ok(hub) => Ok(hub.state.ping()),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(self
+                .committed_ping
+                .lock()
+                .map_err(|_| "Broker status unavailable")?
+                .clone()),
+            Err(_) => Err("Broker state unavailable".into()),
+        }
+    }
     fn with_state<T>(&self, work: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
         let mut hub = self.lock()?;
         if hub.stopping {
             return Err("Broker is stopping".into());
         }
         let previous = hub.state.sequence;
+        let before = (hub.state.checkpoint_last, hub.state.route_epoch);
         let result = work(&mut hub.state);
+        // Includes failed attempts, after the staged state has rolled back.
+        if previous != hub.state.sequence
+            || before != (hub.state.checkpoint_last, hub.state.route_epoch)
+        {
+            let snapshot = hub.state.ping();
+            *self
+                .committed_ping
+                .lock()
+                .map_err(|_| "Broker status unavailable")? = snapshot;
+        }
         hub.committed(previous);
         if previous != hub.state.sequence {
             self.changed.notify_all();
@@ -293,7 +317,15 @@ fn read_request(socket: &UnixStream) -> Result<Value> {
     Ok(value)
 }
 fn watch(shared: &Shared, req: &Value, socket: &mut UnixStream) -> Result<()> {
-    let (id, ready) = shared.lock()?.subscribe(req)?;
+    let (id, ready) = {
+        let mut hub = shared.lock()?;
+        let ready = hub.subscribe(req)?;
+        shared
+            .committed_ping
+            .lock()
+            .map_err(|_| "Broker status unavailable")?["subscribers"] = json!(hub.watchers.len());
+        ready
+    };
     let result = (|| {
         send_frame(socket, &ready)?;
         let mut hub = shared.lock()?;
@@ -318,7 +350,12 @@ fn watch(shared: &Shared, req: &Value, socket: &mut UnixStream) -> Result<()> {
             }
         }
     })();
-    shared.lock()?.unsubscribe(id);
+    let mut hub = shared.lock()?;
+    hub.unsubscribe(id);
+    shared
+        .committed_ping
+        .lock()
+        .map_err(|_| "Broker status unavailable")?["subscribers"] = json!(hub.watchers.len());
     result
 }
 fn wait_answer(shared: &Shared, req: &Value, socket: &UnixStream) -> Result<Option<Value>> {
@@ -385,15 +422,12 @@ fn finish_close(shared: &Shared, req: &Value) -> Result<Value> {
         return self_archive::finish(shared, req, &route, deadline);
     }
     let proof = crate::cli::archive::verify_close(&route)?;
-    let mut hub = shared.lock()?;
-    if hub.stopping || Instant::now() >= deadline {
-        return Err("Codex archive verification timed out; closing route kept".into());
-    }
-    let seq = hub.state.sequence;
-    let result = hub.state.commit_verified_close(req, &route, &proof)?;
-    hub.committed(seq);
-    shared.changed.notify_all();
-    Ok(result)
+    shared.with_state(|state| {
+        if Instant::now() >= deadline {
+            return Err("Codex archive verification timed out; closing route kept".into());
+        }
+        state.commit_verified_close(req, &route, &proof)
+    })
 }
 fn handle(shared: &Shared, socket: &mut UnixStream) -> Result<()> {
     socket
@@ -414,19 +448,8 @@ fn handle(shared: &Shared, socket: &mut UnixStream) -> Result<()> {
             return Ok(());
         }
         Some("codex_turn_error") => return Err("Unknown operation".into()),
-        _ => {
-            let mut hub = shared.lock()?;
-            if hub.stopping {
-                return Ok(());
-            }
-            let seq = hub.state.sequence;
-            let value = hub.state.action(&req)?;
-            hub.committed(seq);
-            if hub.state.sequence != seq {
-                shared.changed.notify_all();
-            }
-            Some(value)
-        }
+        Some("ping") => Some(shared.ping()?),
+        _ => Some(shared.with_state(|state| state.action(&req))?),
     };
     if let Some(result) = result {
         send_frame(socket, &json!({"result":result,"instance":shared.instance}))?;
@@ -527,21 +550,15 @@ fn run(
     clients: &mut Vec<Client>,
     signal: &AtomicBool,
 ) -> Result<()> {
-    let period = Duration::from_secs(30);
-    let mut next = Instant::now() + period;
     loop {
-        if signal.load(Ordering::Relaxed) || shared.lock()?.stopping {
+        // Keep accepting status requests even during durable writes.
+        let stopping = match shared.hub.try_lock() {
+            Ok(hub) => hub.stopping,
+            Err(std::sync::TryLockError::WouldBlock) => false,
+            Err(_) => return Err("Broker state unavailable".into()),
+        };
+        if signal.load(Ordering::Relaxed) || stopping {
             return Ok(());
-        }
-        if Instant::now() >= next {
-            let mut hub = shared.lock()?;
-            let seq = hub.state.sequence;
-            if hub.state.tick().is_err() {
-                eprintln!("{}", json!({"event":"maintenance_failed"}));
-            }
-            hub.committed(seq);
-            shared.changed.notify_all();
-            next = Instant::now() + period;
         }
         clients.retain(|c| !c.worker.is_finished());
         if !readable(listener, 100).map_err(|e| e.to_string())? {
@@ -582,6 +599,14 @@ fn run(
             .map_err(|e| e.to_string())?;
         clients.push(Client { control, worker });
     }
+}
+fn maintenance(shared: Arc<Shared>) -> Result<()> {
+    while !shared.stopping_after(Duration::from_secs(30))? {
+        if shared.with_state(State::tick).is_err() {
+            eprintln!("{}", json!({"event":"maintenance_failed"}));
+        }
+    }
+    Ok(())
 }
 fn auto_delivery(shared: Arc<Shared>, path: PathBuf) -> Result<()> {
     while !shared.stopping_after(Duration::from_secs(30))? {
@@ -695,6 +720,7 @@ pub fn serve(socket: &Path, args: &[String]) -> Result<()> {
     state.stops.socket = Some(path.clone());
     let shared = Arc::new(Shared {
         instance: state.instance.clone(),
+        committed_ping: Mutex::new(state.ping()),
         hub: Mutex::new(Hub {
             state,
             watchers: vec![],
@@ -713,6 +739,13 @@ pub fn serve(socket: &Path, args: &[String]) -> Result<()> {
     let mut clients = Vec::new();
     let mut workers = Vec::new();
     let status = (|| {
+        let ticker = Arc::clone(&shared);
+        workers.push(
+            thread::Builder::new()
+                .name("bridge-maintenance".into())
+                .spawn(move || maintenance(ticker))
+                .map_err(|e| e.to_string())?,
+        );
         let delivery_shared = Arc::clone(&shared);
         let delivery_path = path.clone();
         workers.push(

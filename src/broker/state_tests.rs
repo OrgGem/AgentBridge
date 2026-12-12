@@ -29,7 +29,13 @@ fn failed_commit_publishes_nothing_and_leaves_an_idempotent_retry() {
     let saved = dir.path().join("saved");
     fs::rename(&payload, &saved).unwrap();
     fs::create_dir(&payload).unwrap();
+    let bytes = s.checkpoint_bytes;
+    s.checkpoint_last = None;
+    s.checkpoint_max = 0.;
     assert!(s.action(&send()).is_err());
+    assert_eq!(s.checkpoint_bytes, bytes);
+    assert!(s.checkpoint_last.unwrap() > 0.);
+    assert_eq!(s.checkpoint_last, Some(s.checkpoint_max));
     assert!(s.events.is_empty());
     assert!(s.mail.messages.is_empty());
     assert!(s.mail.keys.is_empty());

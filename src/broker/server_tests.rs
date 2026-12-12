@@ -30,6 +30,7 @@ fn streams_pin_routes_replay_committed_events_and_wait_for_exact_replies() {
     let state = State::load(temp.path(), 8, false, false).unwrap();
     let shared = Arc::new(Shared {
         instance: state.instance.clone(),
+        committed_ping: Mutex::new(state.ping()),
         hub: Mutex::new(Hub {
             state,
             watchers: vec![],
@@ -52,6 +53,16 @@ fn streams_pin_routes_replay_committed_events_and_wait_for_exact_replies() {
         &shared,
         json!({"op":"send", "project":"demo", "sender":"alpha", "recipient":"beta", "key":"question", "body":"Question"}),
     );
+    {
+        // A writer holds the transaction lock with an uncommitted change.
+        let mut hub = shared.lock().unwrap();
+        let saved = std::mem::take(&mut hub.state.mail.messages);
+        let status = rpc(&shared, json!({"op":"ping"}));
+        assert_eq!(status["messages"], 1);
+        assert_eq!(status["subscribers"], 1);
+        assert_eq!(status["checkpoint_bytes"], hub.state.checkpoint_bytes);
+        hub.state.mail.messages = saved;
+    }
     let event = next(&mut watch);
     assert_eq!(event["message"]["id"], sent["id"]);
     drop(watch);

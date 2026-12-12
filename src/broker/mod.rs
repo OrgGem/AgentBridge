@@ -240,11 +240,27 @@ impl State {
     }
     fn save_mail(&mut self) -> Result<()> {
         let start = Instant::now();
-        self.checkpoint_bytes = checkpoint::save_mail(&self.directory, &self.mail, self.max)?;
+        let cpu = checkpoint::thread_seconds();
+        let mut stages = checkpoint::SaveStages::default();
+        let result = checkpoint::save_mail(&self.directory, &self.mail, self.max, &mut stages);
+        if let Ok(size) = &result {
+            self.checkpoint_bytes = *size;
+        }
         let elapsed = start.elapsed().as_secs_f64();
         self.checkpoint_last = Some(elapsed);
         self.checkpoint_max = self.checkpoint_max.max(elapsed);
-        Ok(())
+        if elapsed > 1. {
+            eprintln!(
+                "{}",
+                json!({
+                    "event":"checkpoint_save_slow", "timestamp":now(), "duration_seconds":elapsed,
+                    "thread_cpu_seconds":(checkpoint::thread_seconds()-cpu).max(0.),
+                    "bytes":self.checkpoint_bytes,"retained_count":self.mail.messages.len(),
+                    "outcome":if result.is_ok() {"saved"} else {"failed"},"stages_seconds":stages
+                })
+            );
+        }
+        result.map(|_| ())
     }
     fn message(&self, id: &str) -> Result<&Value> {
         self.mail

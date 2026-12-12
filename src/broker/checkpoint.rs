@@ -134,21 +134,63 @@ pub(super) fn read(path: &Path, limit: usize) -> Result<Option<Value>> {
         .map(Some)
         .map_err(|_| "Invalid checkpoint; refusing to overwrite it".into())
 }
-pub(super) fn write(path: &Path, v: &Value, limit: usize) -> Result<usize> {
+#[derive(Default, serde::Serialize)]
+pub(super) struct SaveStages {
+    validation_serialize: f64,
+    manifest: WriteStages,
+    payload: WriteStages,
+}
+
+#[derive(Default, serde::Serialize)]
+struct WriteStages {
+    write: f64,
+    fsync: f64,
+    fullfsync: f64,
+    rename: f64,
+    directory_sync: f64,
+}
+
+fn timed<T>(elapsed: &mut f64, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    *elapsed += start.elapsed().as_secs_f64();
+    result
+}
+
+pub(super) fn thread_seconds() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is writable and clock_gettime never retains its address.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+        ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+    } else {
+        0.
+    }
+}
+
+fn encoded(v: &Value, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(v).map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     if bytes.len() > limit {
         return Err("Checkpoint exceeds size limit".into());
     }
+    Ok(bytes)
+}
+pub(super) fn write(path: &Path, v: &Value, limit: usize) -> Result<usize> {
+    durable_write(path, &encoded(v, limit)?, &mut WriteStages::default())
+}
+fn durable_write(path: &Path, bytes: &[u8], stages: &mut WriteStages) -> Result<usize> {
     let dir = path.parent().ok_or("Missing state directory")?;
     let mut tmp = NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    tmp.write_all(&bytes)
-        .and_then(|_| tmp.as_file().sync_all())
-        .map_err(|e| e.to_string())?;
-    tmp.persist(path).map_err(|e| e.error.to_string())?;
-    File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| e.to_string())?;
+    timed(&mut stages.write, || tmp.write_all(bytes)).map_err(|e| e.to_string())?;
+    timed(&mut stages.fsync, || tmp.as_file().sync_all()).map_err(|e| e.to_string())?;
+    timed(&mut stages.rename, || tmp.persist(path)).map_err(|e| e.error.to_string())?;
+    timed(&mut stages.directory_sync, || {
+        File::open(dir).and_then(|f| f.sync_all())
+    })
+    .map_err(|e| e.to_string())?;
     Ok(bytes.len())
 }
 fn keys(v: &Value, required: &[&str], allowed: &[&str]) -> Result<()> {
@@ -339,7 +381,7 @@ pub(super) fn limits(max: usize) -> usize {
     max.saturating_mul(1 << 20)
         .saturating_add((16 + 8 + 128) << 20)
 }
-pub(super) fn save_mail(dir: &Path, mail: &Mail, max: usize) -> Result<usize> {
+fn encode_mail(mail: &Mail, max: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     let rows = mail
         .messages
         .values()
@@ -368,15 +410,27 @@ pub(super) fn save_mail(dir: &Path, mail: &Mail, max: usize) -> Result<usize> {
                 .is_none_or(|obj| obj.len() != INTENT_FIELDS.len())
         });
     let v = json!({"version":if extended{2}else{1},"messages":rows,"compact":compact,"keys":keys,"receipts":mail.receipts,"snapshots":mail.snapshots});
+    let limit = limits(max.max(rows.len()));
+    Ok((
+        encoded(&json!({"version":1,"messages":idx}), limit)?,
+        encoded(&v, limit)?,
+    ))
+}
+pub(super) fn save_mail(
+    dir: &Path,
+    mail: &Mail,
+    max: usize,
+    stages: &mut SaveStages,
+) -> Result<usize> {
+    let (manifest, payload) = timed(&mut stages.validation_serialize, || encode_mail(mail, max))?;
     let path = dir.join("correspondence.json");
     let index = dir.join("correspondence-index.json");
-    let limit = limits(max.max(rows.len()));
     if path.exists() {
-        write(&index, &json!({"version":1,"messages":idx}), limit)?;
-        write(&path, &v, limit)
+        durable_write(&index, &manifest, &mut stages.manifest)?;
+        durable_write(&path, &payload, &mut stages.payload)
     } else {
-        let n = write(&path, &v, limit)?;
-        write(&index, &json!({"version":1,"messages":idx}), limit)?;
+        let n = durable_write(&path, &payload, &mut stages.payload)?;
+        durable_write(&index, &manifest, &mut stages.manifest)?;
         Ok(n)
     }
 }
