@@ -38,8 +38,8 @@ The default socket for both implementations is `~/.local/share/agent-bridge/brid
 | Participant | Native delivery |
 | --- | --- |
 | Claude Code / Desktop | `claude-peer` writes an external peer frame to the registered session's local inbox. The dedicated `claude` transport runs the explicitly registered CLI session in plan mode. |
-| Codex / ChatGPT Desktop | The adapter negotiates support for untrusted tool output with the owner of the exact thread. The macOS queue fallback checks the signed CLI and queue owner and uses an ID-only notification. New native Codex sessions inherit the host's permission settings. Archiving supports a direct operation or a handoff to an operator. |
-| Antigravity App / IDE | The operator configures the official `PreInvocation` hook below. A message stays pending until the addressed session reaches a model invocation. An idle session receives it when its next invocation starts. |
+| Codex / ChatGPT Desktop | The adapter negotiates support for untrusted tool output with the owner of the exact thread. The macOS queue fallback checks the signed CLI and queue owner and uses an ID-only notification. New native Codex sessions inherit the host's permission settings. Archiving supports a guarded self-archive queue, a direct operation or an operator handoff. |
+| Antigravity App / IDE | The official `PreInvocation` hook delivers at the next invocation. An opt-in App sidecar can notify an enrolled conversation immediately. |
 
 ### Configure Antigravity
 
@@ -67,6 +67,34 @@ Add the following named entry to the workspace's `.agents/hooks.json`. Use the i
 
 After registration, the first matching invocation enrolls the receiver with the running Rust broker. The hook verifies the provider's conversation ID and workspace, claims at most one pending message and emits a fixed retrieval notice. `agent-bridge receive-agy ID --session SESSION_UUID` returns the peer text as tool output. The result identifies its provenance and authorization. The broker checks the session UUID against the pinned route at retrieval. [Antigravity hook contract](https://antigravity.google/docs/hooks/#preinvocation)
 
+The hook skips requests that have passed their reply deadline. Other pending mail stays eligible. The broker checks the deadline again when the hook claims the message.
+
+#### Immediate delivery from an App sidecar
+
+Inside a configured [Antigravity App sidecar](https://antigravity.google/docs/sidecars/#agentapi), set `AGENT_BRIDGE_AGY_AGENTAPI` to the absolute path of the host-provided `agentapi` executable for the sending process. Keep the default hook configuration on the receiving side. A sidecar can deliver a pending message to a directly registered, enrolled UUID with the following commands.
+
+```sh
+export AGENT_BRIDGE_AGY_AGENTAPI="$(command -v agentapi)"
+agent-bridge deliver MESSAGE_ID --dry-run
+agent-bridge deliver MESSAGE_ID
+```
+
+The adapter checks the route and claim, then calls `agentapi send-message` with a fixed retrieval notice. Peer text stays in the broker. The sidecar path does not accept channel destinations. A possible write with an unconfirmed outcome requires inspection with `agent-bridge show MESSAGE_ID`. There is no automatic resend.
+
+Plain `close NAME --project PROJECT --no-retro REASON` can detach a registered session when [the read-only conversation inventory](https://antigravity.google/docs/cli/conversations/#listing-saved-conversations) reports its exact UUID as `idle`. An open database can be `active` between turns. The bridge keeps the route if it cannot prove idleness. Detaching leaves the conversation available in Antigravity.
+
+### Claude Code usage reports
+
+To feed subscription limits to the local history, configure [Claude Code statusLine](https://code.claude.com/docs/en/statusline#rate-limit-usage) to run `agent-bridge usage --report-claude-statusline`. An existing status line script can pass a copy of its JSON input to this command and discard stdout. The command emits a short line with the available five-hour and seven-day percentages. Events without quota windows leave history unchanged.
+
+Recording requires the event session ID to match `CLAUDE_CODE_SESSION_ID` and the environment to provide `CLAUDE_CODE_ACCOUNT_UUID` or `CLAUDE_CODE_ORGANIZATION_UUID`. Only normalized quota samples and a hashed account identifier go into history. Run `agent-bridge usage --provider claude --json` to inspect the report. The adapter also supports cached readings and explicit operator reports. It does not poll a signed-in account.
+
+### Codex self-archive
+
+With no close operator and no `--keep-route`, `close NAME --project PROJECT --archive --retro-file FILE` uses the self-archive queue by default when the root still needs archiving. Owner policy can disable it with `codex_self_archive`. The broker reserves the exact route and checks the reviewed thread tree and queue owner before submitting a fixed instruction. Only verified native archive state permits retirement of the route.
+
+If the result is `pending_self_archive`, inspect the returned `finish_command`. An ordinary `--finish` checks the existing reservation without submitting the instruction again. Only after verifying that an unconfirmed instruction needs resubmission may an operator explicitly add `--requeue-self-archive` to that command once. The broker refuses a requeue following confirmed acceptance.
+
 ### Codex cooperative stop
 
 `agent-bridge codex-hook install` prints the proposed edit to `hooks.json`. Add `--apply` to install it. The companion binary handles the `PreToolUse` event. `codex-hook status` inspects the installation and `codex-hook uninstall --apply` removes its managed entry.
@@ -90,7 +118,7 @@ The deployment tool builds the locked Rust binaries, moves the selected componen
 
 ## Provider coverage
 
-The Antigravity hook records the workspace and last observed model and delivers on the next invocation. The native adapter currently lacks an API for immediately waking an idle Antigravity session, creating or archiving its UI session, changing its model, or resuming a failed turn. Its public CLI supplies session and usage inventory. Private MCP can also list the signed-in CLI account’s model IDs using `agy --output-format json models`. The integration tests use a simulated account catalog. For a Codex archive, use the native archive operation or the operator handoff. Pending reservations from older brokers can be reconciled once the archive is verified. The Rust CLI does not queue new self-archive instructions. Claude quota reporting uses the local usage cache or an explicit operator report.
+The Antigravity hook records the workspace and last observed model. Its public CLI supplies session and usage inventory. Private MCP also lists the signed-in CLI account’s model IDs using `agy --output-format json models`. Native creation and archival of Antigravity UI sessions, live model changes and failed-turn resumption remain unavailable. The tests use simulated desktop providers and an isolated model catalog.
 
 ## Verification
 
