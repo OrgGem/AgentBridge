@@ -37,7 +37,29 @@ impl State {
         }
         if op == "agy-hook-status" {
             let route = if a.get("id").is_some() {
-                self.message(req(a, "id")?)?["route"].clone()
+                let m = self.message(req(a, "id")?)?;
+                if a["sidecar"] == true {
+                    // Preflight is read-only. Immediately before starting agentapi,
+                    // check enrollment and the guarded claim under this same lock.
+                    let owned = match a.get("expect_dispatch_claim") {
+                        Some(claim) => {
+                            claim.is_string()
+                                && claim == &m["dispatch_claim"]
+                                && m["state"] == "dispatching"
+                        }
+                        None => m["state"] == "pending" && self.blocker(&m["route"]).is_none(),
+                    };
+                    if !owned
+                        || !m["route"]["channel"].is_null()
+                        || m["body_expired"] == true
+                        || expired(m, seconds())
+                        || m.get("close_request").is_some()
+                        || !self.current_route_is(&m["route"])
+                    {
+                        return Err("Antigravity sidecar delivery is no longer eligible".into());
+                    }
+                }
+                m["route"].clone()
             } else {
                 let project = ident(req(a, "project")?)?;
                 let name = ident(req(a, "name")?)?;
@@ -68,7 +90,11 @@ impl State {
                     )
             });
             return Ok(if let Some(s) = seen {
-                json!({"registered":true,"model":s.model})
+                if a["sidecar"] == true && a.get("id").is_some() {
+                    json!({"registered":true,"id":a["id"],"route":route})
+                } else {
+                    json!({"registered":true,"model":s.model})
+                }
             } else {
                 json!({"registered":false})
             });
