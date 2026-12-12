@@ -270,6 +270,12 @@ pub(super) fn run(socket: &Path, args: Usage) -> Result<()> {
     if let Some(path) = args.seed_announcements {
         return wire::output(&store::seed(&dir, &path, now)?);
     }
+    if args.report_claude_statusline {
+        if !matches!(args.provider.as_str(), "claude" | "all") {
+            return Err("--report-claude-statusline requires the Claude provider".into());
+        }
+        return super::statusline::run(&dir, now, args.json);
+    }
     if let Some(path) = args.report_claude {
         return wire::output(&store::report(&dir, &path, now)?);
     }

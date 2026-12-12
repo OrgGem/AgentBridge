@@ -262,11 +262,17 @@ pub(super) fn buckets(
     });
     result
 }
-pub(super) fn claude_current(rows: &mut Vec<Value>, records: &[Value], now: f64) -> Option<Value> {
-    let newest = records
+pub(super) fn latest_claude_report(records: &[Value]) -> Option<&Value> {
+    records
         .iter()
-        .filter(|r| r["source"] == CLAUDE_REPORT && r["status"] != "failed")
-        .max_by(|a, b| text(&a["observed_at"]).cmp(text(&b["observed_at"])))?;
+        .filter(|r| {
+            (r["source"] == CLAUDE_REPORT || r["source"] == statusline::SOURCE)
+                && r["status"] != "failed"
+        })
+        .max_by(|a, b| text(&a["observed_at"]).cmp(text(&b["observed_at"])))
+}
+pub(super) fn claude_current(rows: &mut Vec<Value>, records: &[Value], now: f64) -> Option<Value> {
+    let newest = latest_claude_report(records)?;
     let mut hidden = vec![];
     rows.retain_mut(|row| {
         let latest = records.iter().rev().find(|r| {

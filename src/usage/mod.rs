@@ -8,6 +8,7 @@ pub(crate) use collector::sample;
 mod codex;
 mod history;
 mod session;
+mod statusline;
 mod store;
 use crate::wire;
 use clap::{Args, Subcommand};
@@ -43,6 +44,9 @@ pub struct Usage {
     seed_announcements: Option<PathBuf>,
     #[arg(long)]
     report_claude: Option<PathBuf>,
+    /// Read a Claude Code statusLine event on stdin and display the recorded limits
+    #[arg(long, conflicts_with_all = ["seed_announcements", "report_claude", "events", "refresh"])]
+    report_claude_statusline: bool,
 }
 #[derive(Args)]
 pub struct SessionUsage {

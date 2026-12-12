@@ -173,9 +173,15 @@ pub(super) fn seed(dir: &Path, input: &Path, now: f64) -> Result<Value> {
     }
     Ok(json!({"added":kept,"total":load(&path,"codex",ANN,"at")?.len(),"path":path}))
 }
-pub(super) fn report(dir: &Path, file: &Path, now: f64) -> Result<Value> {
-    if std::env::var_os("CLAUDE_CODE_SESSION_ID").is_none_or(|v| v.is_empty()) {
-        return Err("--report-claude is accepted only from a Claude Code session (CLAUDE_CODE_SESSION_ID unset)".into());
+pub(super) fn report_account(option: &str, session: Option<&str>) -> Result<String> {
+    let caller = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
+    if caller.is_empty() {
+        return Err(format!(
+            "{option} is accepted only from a Claude Code session (CLAUDE_CODE_SESSION_ID unset)"
+        ));
+    }
+    if session.is_some_and(|id| id != caller) {
+        return Err("Claude Code statusLine belongs to a different session".into());
     }
     let account = ["CLAUDE_CODE_ACCOUNT_UUID", "CLAUDE_CODE_ORGANIZATION_UUID"]
         .iter()
@@ -186,7 +192,10 @@ pub(super) fn report(dir: &Path, file: &Path, now: f64) -> Result<Value> {
     let key = hex::encode(Sha256::digest(
         format!("agent-bridge usage account v1\0{account}").as_bytes(),
     ));
-    let account = &key[..16];
+    Ok(key[..16].to_owned())
+}
+pub(super) fn report(dir: &Path, file: &Path, now: f64) -> Result<Value> {
+    let account = report_account("--report-claude", None)?;
     let mut source = String::new();
     if file == Path::new("-") {
         std::io::stdin()
@@ -270,13 +279,19 @@ pub(super) fn append(dir: &Path, provider: &str, new: &[Value], now: f64) -> Res
     let old = records.len();
     let mut switches = std::collections::HashMap::new();
     if provider == "claude" {
+        // A statusLine event may contain just one window. Its last sample can
+        // predate a switch to another account reported on a different window.
+        let latest = super::analytics::latest_claude_report(&records);
         for row in new {
             let bucket = (text(&row["limit_id"]), text(&row["slot"]));
             let prev = records
                 .iter()
                 .rev()
                 .find(|r| r["limit_id"] == row["limit_id"] && r["slot"] == row["slot"]);
-            if prev.is_some_and(|p| p["account"] != row["account"]) {
+            if prev.is_some_and(|p| p["account"] != row["account"])
+                || (row["source"] == statusline::SOURCE
+                    && latest.is_some_and(|p| p["account"] != row["account"]))
+            {
                 let t = time(&row["observed_at"]).ok_or("Invalid observation time")?;
                 let entry = switches.entry(bucket).or_insert(t);
                 *entry = entry.max(t);
