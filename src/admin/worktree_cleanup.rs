@@ -170,8 +170,21 @@ fn workspaces(ws: &Path, root: &Path) -> Result<(Vec<PathBuf>, Vec<Value>), Stri
     clones.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     Ok((repos, clones))
 }
-pub(crate) fn process_cwds() -> Result<Vec<PathBuf>, String> {
-    Ok(open_files(true)?.into_iter().map(|(_, _, p)| p).collect())
+pub(crate) fn process_cwds(explicit_codex_close: bool) -> Result<Vec<PathBuf>, String> {
+    let rows = open_files(true)?;
+    let exempt = if explicit_codex_close {
+        let candidates = rows
+            .iter()
+            .filter_map(|(pid, name, _)| (name == "node_repl").then_some(*pid))
+            .collect::<Vec<_>>();
+        crate::adapters::desktop_helpers(&candidates)
+    } else {
+        BTreeSet::new()
+    };
+    Ok(rows
+        .into_iter()
+        .filter_map(|(pid, name, p)| (name != "node_repl" || !exempt.contains(&pid)).then_some(p))
+        .collect())
 }
 fn holders() -> Result<Vec<(u32, String, PathBuf)>, String> {
     open_files(false)

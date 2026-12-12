@@ -1,9 +1,10 @@
-//! Signed macOS Desktop queue. Only a fixed retrieval notice can cross this path.
+//! Signed macOS Desktop queue. Only fixed notices or the exact root archive instruction can cross this path.
 use super::{DispatchResult, Failure, owned_directory, process, remaining};
 use crate::wire;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     env, fs,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -24,8 +25,10 @@ const STORE_ERROR: &str =
 const OWNER_ERROR: &str = "No unique local Desktop queue owner";
 
 pub(super) fn permitted(socket: &Path) -> bool {
+    wire::expand_home(socket) == wire::default_socket() && default_desktop()
+}
+fn default_desktop() -> bool {
     cfg!(target_os = "macos")
-        && wire::expand_home(socket) == wire::default_socket()
         && [
             "CODEX_HOME",
             "CODEX_SQLITE_HOME",
@@ -152,7 +155,10 @@ pub(super) fn stores(
     }
     Ok((db, queue))
 }
-fn check(route: &Value, sid: &str, deadline: Instant) -> DispatchResult<()> {
+fn checked_stores(
+    route: &Value,
+    deadline: Instant,
+) -> DispatchResult<(std::path::PathBuf, std::path::PathBuf)> {
     if !matches!(
         route["executable"].as_str(),
         None | Some("codex") | Some(CLI)
@@ -161,7 +167,11 @@ fn check(route: &Value, sid: &str, deadline: Instant) -> DispatchResult<()> {
             "Codex Desktop queue requires the default route executable",
         ));
     }
-    let (db, queue) = stores(deadline)?;
+    stores(deadline)
+}
+
+fn check(route: &Value, sid: &str, deadline: Instant) -> DispatchResult<()> {
+    let (db, queue) = checked_stores(route, deadline)?;
     let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| Failure::Before(STORE_ERROR))?;
     conn.busy_timeout(Duration::from_millis(100))
@@ -332,9 +342,127 @@ pub(super) fn wake(sid: &str) -> Result<(), String> {
     capabilities(deadline)?;
     open_wake(sid, false, deadline)
 }
+const BUNDLED_NODE: &str = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl";
+
+fn helper_pids(rows: &str, owner: &str, uid: &str) -> BTreeSet<u32> {
+    rows.lines()
+        .filter_map(|row| {
+            let mut parts = row.split_whitespace();
+            let pid = parts.next()?.parse::<u32>().ok()?;
+            // Both kernel executable and complete argv must match. A process
+            // name alone never exempts a working directory from protection.
+            (pid > 0 && parts.eq([owner, uid, BUNDLED_NODE, BUNDLED_NODE])).then_some(pid)
+        })
+        .collect()
+}
+
+/// Only explicit Codex closes can exempt per-thread helpers belonging to
+/// the single verified queue owner. Failure to prove ownership blocks close.
+pub(crate) fn desktop_helpers(candidates: &[u32]) -> BTreeSet<u32> {
+    if !default_desktop() || candidates.is_empty() || candidates.len() > 1024 {
+        return BTreeSet::new();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let verified = || -> DispatchResult<BTreeSet<u32>> {
+        let queue = env::home_dir()
+            .ok_or(Failure::Before(STORE_ERROR))?
+            .join(".codex/queue_1.sqlite");
+        if !owned_file(&queue) {
+            return Err(Failure::Before(STORE_ERROR));
+        }
+        signature(APP, "com.openai.codex", deadline)?;
+        signature(CLI_BUNDLE, "codex", deadline)?;
+        let owner = verify_owner(&queue, deadline)?;
+        let owner = owner
+            .split_whitespace()
+            .next()
+            .ok_or(Failure::Before(OWNER_ERROR))?;
+        let ids = candidates
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = probe(
+            Command::new("/bin/ps").args([
+                "-ww",
+                "-p",
+                &ids,
+                "-o",
+                "pid=,ppid=,uid=,comm=,command=",
+            ]),
+            deadline,
+            OWNER_ERROR,
+        )?;
+        Ok(helper_pids(
+            &rows,
+            owner,
+            &unsafe { libc::getuid() }.to_string(),
+        ))
+    };
+    verified().unwrap_or_default()
+}
+
+/// Receipt validation is separate from archive verification. A missing receipt
+/// must leave a durable reservation until an operator reconciles it.
+pub(crate) enum QueueSubmission {
+    Accepted,
+    Refused(String),
+    Uncertain,
+}
+
+pub(crate) trait ArchiveQueue {
+    fn check(&self, route: &Value, deadline: Instant) -> Result<(), String>;
+    fn submit(&self, sid: &str, deadline: Instant) -> QueueSubmission;
+    fn wake(&self, sid: &str) -> Result<(), String>;
+}
+
+pub(crate) struct DesktopQueue;
+impl ArchiveQueue for DesktopQueue {
+    fn check(&self, route: &Value, deadline: Instant) -> Result<(), String> {
+        if !default_desktop() {
+            return Err("Codex Desktop queue requires the default Desktop configuration".into());
+        }
+        // The archive coordinator checks the exact saved root and subtree
+        // on an isolated copy of this store immediately before submission.
+        checked_stores(route, deadline)
+            .and_then(|(_, queue)| verify_owner(&queue, deadline))
+            .map(|_| ())
+            .map_err(|e| e.text().to_string())
+    }
+
+    fn submit(&self, sid: &str, deadline: Instant) -> QueueSubmission {
+        if !Uuid::parse_str(sid).is_ok_and(|u| u.to_string() == sid) {
+            return QueueSubmission::Refused("Invalid exact Codex thread identity".into());
+        }
+        let instruction = format!(
+            "Archive this Codex Desktop thread now. Call the Codex app set_thread_archived tool with threadId \"{sid}\", hostId \"local\", source \"codex\", and archived true. Take no other action."
+        );
+        match enqueue(sid, &instruction, deadline) {
+            Ok(_) => QueueSubmission::Accepted,
+            Err(Failure::Before(reason)) => QueueSubmission::Refused(reason.to_owned()),
+            Err(_) => QueueSubmission::Uncertain,
+        }
+    }
+
+    fn wake(&self, sid: &str) -> Result<(), String> {
+        if !default_desktop() {
+            return Err("Codex Desktop wake requires the default Desktop configuration".into());
+        }
+        wake(sid)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_owner_bound_unmodified_helpers_are_exempt() {
+        let rows = format!(
+            "10 7 501 {BUNDLED_NODE} {BUNDLED_NODE}\n11 8 501 {BUNDLED_NODE} {BUNDLED_NODE}\n12 7 501 other {BUNDLED_NODE}\n13 7 501 {BUNDLED_NODE} {BUNDLED_NODE} arg\n14 7 502 {BUNDLED_NODE} {BUNDLED_NODE}"
+        );
+        assert_eq!(helper_pids(&rows, "7", "501"), BTreeSet::from([10]));
+    }
+
     #[test]
     fn exact_queue_receipt() {
         let sid = Uuid::new_v4().to_string();

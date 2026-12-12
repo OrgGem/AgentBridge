@@ -6,7 +6,7 @@ use uuid::Uuid;
 const BAD_RESPONSE: &str = "Agent Bridge broker did not return a usable message response.";
 const UNMATCHED: &str = "No correspondence matches this Codex thread and message ID.";
 
-fn quoted(word: &str) -> String {
+pub(super) fn quoted(word: &str) -> String {
     if !word.is_empty()
         && word
             .bytes()

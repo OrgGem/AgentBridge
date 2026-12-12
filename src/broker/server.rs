@@ -438,6 +438,11 @@ fn handle(shared: &Shared, socket: &mut UnixStream) -> Result<()> {
         Some("watch") => return watch(shared, &req, socket),
         Some("wait") => wait_answer(shared, &req, socket)?,
         Some("close-finish") => Some(finish_close(shared, &req)?),
+        Some("close-self-archive" | "close-requeue-self-archive") => Some(self_archive::start(
+            shared,
+            &req,
+            &crate::adapters::DesktopQueue,
+        )?),
         Some("shutdown") => {
             send_frame(
                 socket,

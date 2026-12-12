@@ -6,7 +6,7 @@ mod self_archive;
 mod snapshot;
 use super::{lifecycle, transcripts};
 use crate::{admin, wire};
-pub(crate) use self_archive::self_archive_readback;
+pub(crate) use self_archive::{check_archive_review, check_quiescence, self_archive_readback};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub(crate) use snapshot::read_bound_rollout;
@@ -99,7 +99,7 @@ pub(crate) fn operator_subtree(
     }
     let descendants = snap.descendants(root)?;
     let holders = if check_processes {
-        admin::worktrees::process_cwds()?
+        admin::worktrees::process_cwds(true)?
     } else {
         Vec::new()
     };
@@ -232,7 +232,7 @@ impl Guard {
         if closing.is_some() && !found {
             return Err("Closing route differs from routing snapshot; check --state-dir".into());
         }
-        let holders = admin::worktrees::process_cwds()?
+        let holders = admin::worktrees::process_cwds(closing.is_some())?
             .iter()
             .map(|p| absolute(p))
             .collect::<Result<_, _>>()?;

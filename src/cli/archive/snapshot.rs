@@ -117,7 +117,7 @@ fn private_copy(source: &Path, target: &Path, deadline: Option<Instant>) -> Resu
     dest.flush().map_err(|e| e.to_string())
 }
 
-fn with_private_copy<T>(
+pub(super) fn with_private_copy<T>(
     path: &Path,
     deadline: Option<Instant>,
     query: impl FnOnce(&Path) -> Result<T, String>,

@@ -232,6 +232,7 @@ pub(super) enum Target<'a> {
     Sweep,
     Close(&'a Value),
     Descendants(&'a Value),
+    Queued(&'a Value),
 }
 pub(super) fn apply_group(
     exe: &str,
@@ -244,7 +245,7 @@ pub(super) fn apply_group(
 ) -> Result<(Vec<Value>, bool), String> {
     let closing = match target {
         Target::Sweep => None,
-        Target::Close(r) | Target::Descendants(r) => Some(r),
+        Target::Close(r) | Target::Descendants(r) | Target::Queued(r) => Some(r),
     };
     let root = text(item, "id")?;
     let mut expected = BTreeMap::new();
@@ -269,12 +270,21 @@ pub(super) fn apply_group(
     };
     let mut receipts = Vec::new();
     let mut failed = BTreeSet::new();
+    let mut deferred = BTreeSet::new();
     for (_, id) in order {
-        if id == root && matches!(target, Target::Descendants(_)) {
+        if id == root && matches!(target, Target::Descendants(_) | Target::Queued(_)) {
             continue;
         }
         let subtree = ids(group.expected[&id], "descendants")?;
-        let (receipt, stopped) = if subtree.is_disjoint(&failed) {
+        let (receipt, stopped) = if !subtree.is_disjoint(&deferred) && subtree.is_disjoint(&failed)
+        {
+            // A parent archive would cascade through a held child. Only the
+            // reviewed root may perform that action after the broker checks.
+            (
+                json!({"id":id,"archived":false,"status":"deferred_cascade_ancestor"}),
+                false,
+            )
+        } else if subtree.is_disjoint(&failed) {
             group.archive_one(&id, &subtree).unwrap_or_else(|reason| {
                 (json!({"id":id,"archived":false,"status":"safety_or_readback_failed","reason":reason}), true)
             })
@@ -284,7 +294,16 @@ pub(super) fn apply_group(
                 false,
             )
         };
-        if receipt["archived"] != true {
+        if receipt["status"] == "deferred_cascade_ancestor"
+            || (matches!(target, Target::Queued(_))
+                && receipt["reason"] == "desktop_holds_thread"
+                && receipt["status"] == "not_archived"
+                && receipt["stable_writer"] == true)
+        {
+            deferred.insert(id);
+        } else if receipt["archived"] != true
+            || (matches!(target, Target::Queued(_)) && receipt.get("provider_error").is_some())
+        {
             failed.insert(id);
         }
         receipts.push(receipt);
@@ -394,6 +413,16 @@ impl ReviewedGroup<'_> {
         let missing: Vec<_> = subtree.iter().filter(|s| after.proof(s).is_err()).collect();
         if !missing.is_empty() {
             receipt["not_archived_descendants"] = json!(missing);
+        }
+        if receipt["reason"] == "desktop_holds_thread"
+            && after.rows[id]["archived"] == false
+            && missing.is_empty()
+            && receipt.get("unlisted").is_none()
+            && after_desc == *subtree
+            && after.descendants(self.root)? == before.descendants(self.root)?
+            && after.rows[id]["rollout"] == before.rows[id]["rollout"]
+        {
+            receipt["stable_writer"] = json!(true);
         }
         match verified {
             Ok(proof) if missing.is_empty() => {

@@ -5,6 +5,7 @@ mod claude;
 mod codex;
 mod codex_open;
 mod codex_queue;
+pub(crate) use codex_queue::{ArchiveQueue, DesktopQueue, QueueSubmission, desktop_helpers};
 mod codex_queue_open;
 pub use codex_open::{open_codex, open_codex_with_options};
 mod process;

@@ -154,7 +154,7 @@ impl State {
         }
         self.check_protected(target, &ids)
     }
-    fn check_protected(&self, target: &Value, ids: &[String]) -> Result<()> {
+    pub(super) fn check_protected(&self, target: &Value, ids: &[String]) -> Result<()> {
         let protected: HashSet<_> = ids
             .iter()
             .map(String::as_str)
@@ -181,6 +181,10 @@ impl State {
         Ok(())
     }
     pub(super) fn prepare_close(&mut self, a: &Value) -> Result<Value> {
+        self.reserve_close(a, false)
+    }
+
+    pub(super) fn reserve_close(&mut self, a: &Value, queued: bool) -> Result<Value> {
         let mut r = self.open_target(&a["expected_route"])?;
         if a["project"] != r["project"] || a["name"] != r["name"] {
             return Err("Endpoint is missing or changed".into());
@@ -191,7 +195,7 @@ impl State {
             .map(|v| v.as_str().ok_or("Invalid Codex native close guard"))
             .transpose()?;
         if let Some(close_id) = r["closing"].as_str() {
-            if r["closing_self_archive"] == true {
+            if queued || r["closing_self_archive"] == true {
                 return Err(
                     "Codex self-archive is already reserved; inspect the route and use --finish"
                         .into(),
@@ -205,7 +209,14 @@ impl State {
             return Ok(json!({"route":r,"message":self.close_message(close_id)?}));
         }
         let operator = self.enrolled_operator(digest.is_some())?;
-        if digest.is_some()
+        if queued && (operator.is_some() || digest.is_none() || a.get("check_only").is_some()) {
+            return Err(
+                "Codex self-archive requires a reviewed subtree without a preferred operator"
+                    .into(),
+            );
+        }
+        if !queued
+            && digest.is_some()
             && (operator.is_none() || operator.as_ref() != a.get("expected_operator"))
         {
             return Err(
@@ -214,7 +225,12 @@ impl State {
         }
         self.scope(&r, operator.as_ref())?;
         if let Some(s) = digest {
-            self.check_subtree(&r, s)?;
+            if queued && let Some(review) = a.get("cascade") {
+                let ids = crate::cli::archive::check_archive_review(&r, review, s)?;
+                self.check_protected(&r, &ids)?;
+            } else {
+                self.check_subtree(&r, s)?;
+            }
         }
         if a["check_only"] == true {
             return Ok(json!({"ready":true}));
@@ -223,19 +239,78 @@ impl State {
         if let Some(s) = digest {
             r["closing_native_scope"] = json!(s);
         }
+        if queued {
+            r["closing_self_archive"] = json!(true);
+            if let Some(cascade) = a.get("cascade") {
+                r["closing_reviewed_descendants"] = cascade["reviewed"].clone();
+                r["closing_cascade_deferred"] = cascade["deferred"].clone();
+            }
+            if let Some(retro) = a.get("retro") {
+                use std::os::unix::fs::DirBuilderExt;
+                crate::admin::retro::validate_prepared(retro, &r)?;
+                let staged = self.staged_retro(&r)?;
+                let dir = staged.parent().ok_or("Invalid staged retro directory")?;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .map_err(|e| e.to_string())?;
+                checkpoint::secure_directory(dir)?;
+                checkpoint::write(&staged, retro, 2 * 1024 * 1024)?;
+            }
+        }
+        self.save_closing(&r)?;
+        Ok(json!({"route":r,"operator":operator}))
+    }
+    fn staged_retro(&self, r: &Value) -> Result<PathBuf> {
+        Ok(self
+            .directory
+            .join("pending-close-retros")
+            .join(format!("{}.json", req(r, "closing")?)))
+    }
+    pub(super) fn save_closing(&mut self, r: &Value) -> Result<()> {
+        checkpoint::validate_route(r, false, true)?;
+        evidence::validate_guards(r, 7)?;
         let mut updated = self.routes.clone();
         let record = updated
             .endpoints
             .iter_mut()
-            .find(|v| same(v, &r, &["name", "project"]))
+            .find(|v| same(v, r, &["name", "project"]))
             .ok_or("Endpoint is missing or changed")?;
         *record = r.clone();
         checkpoint::save_routes(&self.directory, &updated)?;
         self.routes = updated;
         self.route_epoch = self.route_epoch.wrapping_add(1);
         self.diagnostics
-            .remove(&(req(&r, "project")?.to_owned(), req(&r, "name")?.to_owned()));
-        Ok(json!({"route":r,"operator":operator}))
+            .remove(&(req(r, "project")?.to_owned(), req(r, "name")?.to_owned()));
+        Ok(())
+    }
+    pub(super) fn queue_outcome(
+        &mut self,
+        r: &Value,
+        reason: &str,
+        release: bool,
+    ) -> Result<Value> {
+        let (path, note) = if release {
+            self.save_closing(&select(r, ROUTE_FIELDS))?;
+            let _ = std::fs::remove_file(self.staged_retro(r)?);
+            ("not_archived", reason)
+        } else {
+            (
+                "pending_self_archive",
+                "Self-archive acceptance was not confirmed. Verify with --finish",
+            )
+        };
+        let mut output = r.clone();
+        output["archive_path"] = json!(path);
+        output["note"] = json!(note);
+        output["reason"] = json!(reason);
+        output["route_removed"] = json!(false);
+        output["wake_requested"] = json!(false);
+        output["wake_reason"] = json!("Self-archive queue acceptance was not confirmed");
+        self.pending.push(json!({"type":"close_archive","route":select(r,ROUTE_FIELDS),"archive_path":path,"note":note,"reason":reason}));
+        self.commit_events();
+        Ok(output)
     }
     fn closing(&self, a: &Value) -> Result<Value> {
         endpoint_key(&self.routes.endpoints, req(a, "project")?, req(a, "name")?)
@@ -454,10 +529,7 @@ impl State {
             }
         }
         let mut notice = None;
-        let staged = self
-            .directory
-            .join("pending-close-retros")
-            .join(format!("{}.json", req(r, "closing")?));
+        let staged = self.staged_retro(r)?;
         if r["closing_self_archive"] == true {
             let record = checkpoint::read(&staged, 2 * 1024 * 1024).and_then(|staged| {
                 let Some(prepared) = staged else {

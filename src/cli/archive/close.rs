@@ -151,11 +151,12 @@ pub(crate) fn start(
     socket: &Path,
     dir: &Path,
     target: &Value,
-    timeout: Duration,
+    explicit_timeout: Option<Duration>,
     handoff: bool,
     keep_route: bool,
     retro: Prepared,
 ) -> Result<Value, String> {
+    let timeout = explicit_timeout.unwrap_or(Duration::from_secs(10));
     if target["transport"] != "codex" {
         return Err("This route requires its own provider's archive verifier".into());
     }
@@ -256,11 +257,44 @@ pub(crate) fn start(
     };
     if verified().is_err() {
         if !keep_route && policy["codex_self_archive"].as_bool().unwrap_or(true) {
-            result["status"] = json!("not_archived");
-            result["reason"] = json!(
-                "The configured Codex self-archive path requires a verified queue coordinator"
-            );
-            return Ok(result);
+            let review = self_archive::prepare_review(&path, dir, target, &item, &snap, timeout)?;
+            if review.get("scope").is_none() {
+                result["status"] = json!("not_archived");
+                result["reason"] = json!("Codex descendant archive was not confirmed");
+                result["results"] = review["results"].clone();
+                return Ok(result);
+            }
+            let (store, row, notify) = retro.into_parts();
+            let store = std::path::absolute(store).map_err(|e| e.to_string())?;
+            let budget = explicit_timeout.unwrap_or(Duration::from_secs(120));
+            let request = json!({"op":"close-self-archive","expected_route":target,"project":target["project"],"name":target["name"],
+                "native_scope":review["scope"], "cascade":review["cascade"],"timeout":budget.as_secs_f64(),
+                "retro":{"row":row,"store":store,"target":notify}});
+            let reply = match wire::request(socket, &request, budget + Duration::from_secs(40)) {
+                Ok(r) => r,
+                Err(error) => {
+                    // Reconcile a lost reply, never submit the instruction again.
+                    let current =
+                        lifecycle::route(socket, text(target, "project")?, text(target, "name")?);
+                    if let Ok(route) = current
+                        && route["closing_self_archive"] == true
+                        && [
+                            "project",
+                            "name",
+                            "transport",
+                            "cwd",
+                            "session",
+                            "executable",
+                        ]
+                        .iter()
+                        .all(|k| route[k] == target[k])
+                    {
+                        return lifecycle::reservation(socket, &route, true);
+                    }
+                    return Err(error);
+                }
+            };
+            return lifecycle::archive_view(socket, target, &reply);
         }
         let (rows, stopped) = apply::apply_group(
             apply::executable()?,

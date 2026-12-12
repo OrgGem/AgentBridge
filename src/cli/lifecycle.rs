@@ -106,8 +106,153 @@ fn close_worktree(args: &Close, route: &Value, report: &mut Value) -> bool {
     report["worktree"]["removed"] != true
 }
 
+pub(super) fn archive_view(socket: &Path, route: &Value, result: &Value) -> Result<Value, String> {
+    let sid = &route["session"];
+    let name = &route["name"];
+    let project = &route["project"];
+    if result["session"] != *sid
+        || result["name"] != *name
+        || result["project"] != *project
+        || result["transport"] != "codex"
+        || !result["route_removed"].is_boolean()
+        || (route.get("closing").is_none() && result["archive_path"].as_str().is_none())
+    {
+        return Err("Broker did not confirm the addressed archive handoff".into());
+    }
+    let close_id = result["closing"]
+        .as_str()
+        .filter(|s| Uuid::parse_str(s).is_ok_and(|v| v.to_string() == *s))
+        .ok_or("Missing close ID")?;
+    let mut view = json!({"name":name,"project":project,"transport":"codex","session":sid,"close_id":close_id,"route_removed":result["route_removed"]});
+    if let Some(path) = result["archive_path"].as_str() {
+        let archived = matches!(path, "self_archive" | "root_cascade");
+        view["archive_path"] = json!(path);
+        view["archive_incomplete"] = json!(!archived);
+        view["archived"] = json!(archived);
+        view["closed"] = json!(archived);
+    } else {
+        view["archived"] = json!(true);
+        view["closed"] = json!(true);
+    }
+    view["method"] = json!("archive");
+    view["host"] = json!("codex");
+    view["resumable"] = json!(true);
+    view["status"] = if view["archived"] == true {
+        if view["route_removed"] == true {
+            json!("closed")
+        } else {
+            json!("archive_verified")
+        }
+    } else {
+        view["archive_path"].clone()
+    };
+    for key in [
+        "cleanup_error",
+        "route_error",
+        "operator_error",
+        "correspondence_cleanup",
+        "reason",
+        "note",
+        "results",
+        "count",
+        "root_archived",
+        "readback",
+        "wake_requested",
+        "descendant",
+        "descendant_state",
+        "retro_recorded",
+        "retro_error",
+        "retro_id",
+        "store",
+        "notification",
+        "identity",
+        "rollout_format",
+        "operator_receipt",
+        "wake_reason",
+    ] {
+        if let Some(v) = result.get(key) {
+            view[key] = v.clone();
+        }
+    }
+
+    if view["archive_path"] == "pending_self_archive" {
+        if !view["reason"].is_string() {
+            view["reason"] = json!("archive_unverified");
+        }
+        if view.get("results").is_none() {
+            view["readback"] = json!("unavailable");
+            view["root_archived"] = Value::Null;
+        }
+    }
+    if let Some(msg) = result.get("retro_message")
+        && view["archived"] == true
+        && view["route_removed"] == true
+        && msg["id"].is_string()
+        && result["notification"]["id"] == msg["id"]
+    {
+        match super::push_if_peer(socket, msg.clone()) {
+            Ok(m) => view["notification"]["state"] = m["state"].clone(),
+            Err(e) => {
+                view["notification"]["error"] = json!(e);
+                view["notification"]["retry"] = json!(false);
+            }
+        }
+    }
+    Ok(view)
+}
+
+pub(super) fn reservation(socket: &Path, route: &Value, reconciled: bool) -> Result<Value, String> {
+    let mut result = route.clone();
+    result["archive_path"] = json!("pending_self_archive");
+    result["route_removed"] = json!(false);
+    result["reason"] = json!(if reconciled {
+        "self_archive_reply_unconfirmed"
+    } else {
+        "self_archive_already_reserved"
+    });
+    result["note"] = json!("Codex self-archive is already reserved");
+    result["wake_requested"] = json!(false);
+    result["wake_reason"] = json!("Self-archive is already reserved");
+    archive_view(socket, route, &result)
+}
+
+fn finish_command(socket: &Path, args: &Close, view: &mut Value) -> Result<(), String> {
+    use super::receive::quoted;
+    if view["archive_path"] != "pending_self_archive" {
+        return Ok(());
+    }
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let address = std::path::absolute(wire::expand_home(socket)).map_err(|e| e.to_string())?;
+    let mut words = vec![
+        exe.to_str().ok_or("CLI path is not UTF-8")?,
+        "--socket",
+        address.to_str().ok_or("Socket path is not UTF-8")?,
+        "close",
+        view["name"].as_str().ok_or("Missing close route")?,
+        "--project",
+        view["project"].as_str().ok_or("Missing close project")?,
+        "--finish",
+        view["close_id"].as_str().ok_or("Missing close ID")?,
+        "--expect-session",
+        view["session"].as_str().ok_or("Missing close session")?,
+    ];
+    if args.remove_worktree {
+        words.push("--remove-worktree");
+        if let Some(spec) = args.landed_in.as_deref() {
+            words.extend(["--landed-in", spec]);
+        }
+    }
+    let command = words.into_iter().map(quoted).collect::<Vec<_>>().join(" ");
+    view["finish_command"] = json!(command);
+    Ok(())
+}
+
 pub(super) fn close(socket: &Path, args: Close) -> Result<i32, String> {
-    let timeout = seconds(args.timeout.unwrap_or(10.0), 600)?;
+    let timeout = seconds(
+        args.timeout
+            .unwrap_or(if args.requeue_self_archive { 120. } else { 10. }),
+        600,
+    )?;
     if args.saved_state {
         return Err("The saved-state release was removed (#212): Agent Bridge never writes Codex state. Archive the thread natively in Codex, then run close --finish.".into());
     }
@@ -174,62 +319,13 @@ pub(super) fn close(socket: &Path, args: Close) -> Result<i32, String> {
         let result = wire::request(
             socket,
             &json!({"op":op,"name":name,"project":project,"close_id":close_id,"session":sid,"timeout":timeout.as_secs_f64()}),
-            timeout + Duration::from_secs(15),
+            timeout + Duration::from_secs(45),
         )?;
         if result["session"] != *sid || result["closing"] != close_id {
             return Err("Broker did not confirm the addressed archive handoff".into());
         }
-        let mut view = json!({"name":name,"project":project,"transport":"codex","session":sid,"close_id":close_id,"route_removed":result["route_removed"]});
-        if let Some(path) = result["archive_path"].as_str() {
-            let archived = matches!(path, "self_archive" | "root_cascade");
-            view["archive_path"] = json!(path);
-            view["archive_incomplete"] = json!(!archived);
-            view["archived"] = json!(archived);
-            view["closed"] = json!(archived);
-        } else {
-            view["archived"] = json!(true);
-            view["closed"] = json!(true);
-        }
-        view["method"] = json!("archive");
-        view["host"] = json!("codex");
-        view["resumable"] = json!(true);
-        view["status"] = if view["archived"] == true {
-            if view["route_removed"] == true {
-                json!("closed")
-            } else {
-                json!("archive_verified")
-            }
-        } else {
-            view["archive_path"].clone()
-        };
-        for key in [
-            "cleanup_error",
-            "route_error",
-            "operator_error",
-            "correspondence_cleanup",
-            "reason",
-            "note",
-            "results",
-            "count",
-            "root_archived",
-            "readback",
-            "wake_requested",
-            "descendant",
-            "descendant_state",
-            "retro_recorded",
-            "retro_error",
-            "retro_id",
-            "store",
-            "notification",
-            "identity",
-            "rollout_format",
-            "operator_receipt",
-            "wake_reason",
-        ] {
-            if let Some(v) = result.get(key) {
-                view[key] = v.clone();
-            }
-        }
+        let mut view = archive_view(socket, &registered, &result)?;
+        finish_command(socket, &args, &mut view)?;
         let failed = close_worktree(&args, &registered, &mut view)
             || view["archive_incomplete"] == true
             || view["route_removed"] != true;
@@ -251,6 +347,16 @@ pub(super) fn close(socket: &Path, args: Close) -> Result<i32, String> {
         let result = super::archive::close::resume_handoff(socket, &registered, timeout)?;
         wire::output(&result)?;
         return Ok(i32::from(result.get("operator_error").is_some()));
+    }
+    if registered["closing_self_archive"] == true
+        && args.archive
+        && !args.keep_route
+        && !args.handoff
+    {
+        let mut view = reservation(socket, &registered, false)?;
+        finish_command(socket, &args, &mut view)?;
+        wire::output(&view)?;
+        return Ok(1);
     }
     if registered.get("closing").is_some() {
         return Err("Codex route is closing; finish the native archive handoff".into());
@@ -275,11 +381,12 @@ pub(super) fn close(socket: &Path, args: Close) -> Result<i32, String> {
             socket,
             &directory,
             &registered,
-            timeout,
+            args.timeout.map(|_| timeout),
             args.handoff,
             args.keep_route,
             retro,
         )?;
+        finish_command(socket, &args, &mut result)?;
         let failed = close_worktree(&args, &registered, &mut result)
             || result.get("cleanup_error").is_some()
             || result.get("operator_error").is_some()
