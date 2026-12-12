@@ -44,3 +44,13 @@ fn codex_observer_reserves_before_writing_and_stops_after_a_lost_reply() {
         "Codex observer interoperability fixture failed"
     );
 }
+
+#[test]
+fn claude_waits_only_for_confirmed_predecessors() {
+    let status = std::process::Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/native_peer.py"))
+        .arg(env!("CARGO_BIN_EXE_agent-bridge"))
+        .status()
+        .expect("Python 3.10+ is required for the isolated Claude fixture");
+    assert!(status.success(), "Claude delivery fixture failed");
+}
