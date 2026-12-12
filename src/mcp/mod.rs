@@ -368,7 +368,7 @@ fn dispatch(request: &Value, path: &Path, inbox: Option<&Inbox>) -> Option<Value
                 match inbox.call(name, args) {
                     Ok(data) => tool_result(json!({"ok":true,"data":data})),
                     Err(code) => {
-                        let mut error = json!({"code":code,"message":code.replace('_'," ").to_lowercase(),"retryable":false});
+                        let mut error = private::public_error(code);
                         if code == "BROKER_RESTARTED" {
                             let lost = crate::wire::request(
                                 path,

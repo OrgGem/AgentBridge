@@ -19,6 +19,15 @@ use uuid::Uuid;
 
 const BAD: &str = "INVALID_ARGUMENT";
 const OFFLINE: &str = "BACKEND_UNAVAILABLE";
+// A binding refusal before posting has a distinct public diagnostic. Inbox
+// cursor errors named ROUTE_CHANGED still use their own public error code.
+const BINDING_CONFLICT: &str = "SEND_BINDING_CONFLICT";
+pub(super) fn public_error(code: &str) -> Value {
+    if code == BINDING_CONFLICT {
+        return json!({"code":OFFLINE,"message":"ROUTE_CHANGED: The registered route does not match this session; no message was sent.","retryable":false});
+    }
+    json!({"code":code,"message":code.replace('_'," ").to_lowercase(),"retryable":false})
+}
 const MISSING: &str = "NOT_FOUND";
 
 pub(super) struct Inbox {
@@ -428,6 +437,11 @@ impl Inbox {
     pub(super) fn rpc(&self, args: &Value) -> Result<Value, &'static str> {
         crate::wire::request(&self.socket, args, Duration::from_secs(3)).map_err(|e| {
             match e.as_str() {
+                "Route name is already in use; use a different name"
+                    if args["op"] == "register" =>
+                {
+                    BINDING_CONFLICT
+                }
                 "BROKER_RESTARTED" => "BROKER_RESTARTED",
                 "ROUTE_CHANGED" => "ROUTE_CHANGED",
                 "CURSOR_EXPIRED" => "CURSOR_EXPIRED",

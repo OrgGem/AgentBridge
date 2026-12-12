@@ -216,6 +216,26 @@ def run(binary, discover=False):
                 replay = success(call(rpc, "bridge_session_create", **creation))
                 assert replay["operation_id"] == created["operation_id"] and replay["replayed"]
                 assert success(call(rpc, "bridge_message_send", **message))["operation_id"] == sent["operation_id"]
+            # Compare both acceptance and queued dispatch against a changed route.
+            oracle = mcp_phase1.Engine(policy, mcp_phase1.Backend(broker.path), start=False)
+            try:
+                queued = success(oracle.call("bridge_message_send", dict(message, idempotency_key="fixture-before-change-001")))
+                session = oracle.session(sid, policy["principal"])
+                broker.call("unregister", project="demo", name=session["route"])
+                broker.call("register", project="demo", name=session["route"], cwd=str(root),
+                            transport="claude-peer", session=str(uuid4()))
+                changed = dict(message, idempotency_key="fixture-after-change-001")
+                expected = oracle.call("bridge_message_send", changed)["error"]
+                assert expected["message"].startswith("ROUTE_CHANGED:")
+            finally:
+                oracle.close()
+            with native(binary, broker, config) as rpc:
+                error = call(rpc, "bridge_message_send", **changed)["error"]
+                assert error == expected, (error, expected)
+                result = success(call(rpc, "bridge_operation_get", operation_id=queued["operation_id"],
+                                      wait_ms=5000))
+                assert result["status"] == "failed" and result["failure"]["message"] == expected["message"]
+                assert result["failure"]["code"] == "BACKEND_UNAVAILABLE"
                 desktop_op = success(call(rpc, "bridge_session_create", workspace_alias="desk",
                                           idempotency_key="create-fixture-desktop"))
                 desktop_result = success(call(rpc, "bridge_operation_get",

@@ -232,7 +232,8 @@ impl Inbox {
     }
 
     fn fail(&self, op: &mut Value, code: Fault, unknown: bool) -> Result<(), Fault> {
-        let failure = json!({"code":code,"message":code.replace('_'," ").to_lowercase(),"retryable":false,"operation_id":op["operation_id"]});
+        let mut failure = public_error(code);
+        failure["operation_id"] = op["operation_id"].clone();
         self.write_op(op,json!({"status":if unknown {"unknown"}else{"failed"},"failure":failure,"result":null,"closed_epoch":now()}))
     }
 
@@ -307,7 +308,7 @@ impl Inbox {
                 .route_rows(s)?
                 .into_iter()
                 .find(|r| r["name"] == s["route"])
-                .ok_or(OFFLINE)?;
+                .ok_or(BINDING_CONFLICT)?;
             row["transport"].clone()
         } else {
             s["transport"].clone()
@@ -331,7 +332,10 @@ impl Inbox {
             .filter(|v| !v.is_null())
             .unwrap_or(&s["workspace"]["cwd"]);
         let cwd = cwd.as_str().ok_or(OFFLINE)?;
-        if !canonical_dir(&json!(cwd)) || s["uuid"] != dest["uuid"] {
+        if s["uuid"] != dest["uuid"] {
+            return Err(BINDING_CONFLICT);
+        }
+        if !canonical_dir(&json!(cwd)) {
             return Err(OFFLINE);
         }
         let transport = get_text(dest, "transport")?;
@@ -347,7 +351,7 @@ impl Inbox {
                         .all(|k| row[k] == expected[k]) => {}
                 None if allow_missing
                     && !(s["pinned"] == true && expected["name"] == s["route"]) => {}
-                _ => return Err(OFFLINE),
+                _ => return Err(BINDING_CONFLICT),
             }
         }
         let bound = s["pinned"] == true || s["registered"] == true;
@@ -368,6 +372,7 @@ impl Inbox {
                     Some("running" | "busy") => "busy",
                     _ => return Err(OFFLINE),
                 },
+                Ok(_) => return Err(BINDING_CONFLICT),
                 Err(_)
                     if purpose.for_send()
                         && bound
@@ -385,7 +390,7 @@ impl Inbox {
                     .as_ref()
                     .is_some_and(|r| r["id"] != sid || r["cwd"] != cwd)
                 {
-                    return Err(OFFLINE);
+                    return Err(BINDING_CONFLICT);
                 }
                 let allow_queue = purpose.for_send() && bound;
                 let probe = crate::adapters::probe_codex(
@@ -427,7 +432,7 @@ impl Inbox {
                         .iter()
                         .all(|k| r[k] == expected[k])
                     {
-                        return Err(OFFLINE);
+                        return Err(BINDING_CONFLICT);
                     }
                 }
             }
@@ -661,20 +666,18 @@ impl Inbox {
         let Ok(s) = self.session(&op["agent_session_id"]) else {
             return self.fail(op, OFFLINE, false);
         };
-        let Ok(dest) = self.destination(&s) else {
-            return self.fail(op, OFFLINE, false);
+        let dest = match self.destination(&s) {
+            Ok(dest) if dest == op["destination"] => dest,
+            Ok(_) => return self.fail(op, BINDING_CONFLICT, false),
+            Err(code) => return self.fail(op, code, false),
         };
-        if dest != op["destination"]
-            || self
-                .verify(
-                    &s,
-                    &dest,
-                    s["pinned"] == true || s["discovered"] == true,
-                    Purpose::PrepareSend,
-                )
-                .is_err()
-        {
-            return self.fail(op, OFFLINE, false);
+        if let Err(code) = self.verify(
+            &s,
+            &dest,
+            s["pinned"] == true || s["discovered"] == true,
+            Purpose::PrepareSend,
+        ) {
+            return self.fail(op, code, false);
         }
         let cwd = s
             .get("cwd")
@@ -713,8 +716,10 @@ impl Inbox {
         if self.live_instance().as_ref() != Ok(&instance) {
             return self.fail(op, UNKNOWN, true);
         }
-        if self.verify(&s, &dest, false, Purpose::Send).is_err() {
-            return self.fail(op, OFFLINE, false);
+        match self.verify(&s, &dest, false, Purpose::Send) {
+            Err(BINDING_CONFLICT) => return self.fail(op, UNKNOWN, true),
+            Err(_) => return self.fail(op, OFFLINE, false),
+            Ok(_) => (),
         }
         self.write_op(op, json!({"stage":"push_intent"}))?;
         let result = if msg["state"] == "pending" {
