@@ -141,10 +141,12 @@ impl Inbox {
             {
                 let op: Value = serde_json::from_str(&row.map_err(|e| e.to_string())?)
                     .map_err(|_| "Invalid queued operation")?;
-                match op["kind"].as_str(){
+                match op["kind"].as_str() {
                     Some("session_create") if matches!(creation_provider(&op),"claude"|"codex") => (),
-                    Some("message_send") if matches!(op["destination"]["transport"].as_str(),Some("claude-peer"|"codex"|"agy"))=>(),
-                    _=>return Err("This ledger has an unattempted operation for another worker implementation".into()),
+                    Some("message_send") if op["stage"] == "queued"
+                        && op["backend_id"].is_null() && op["instance"].is_null()
+                        && (op["destination"].is_null() || agent(&op["destination"]["transport"]).is_some()) => (),
+                    _ => return Err("This ledger has an unattempted operation for another worker implementation".into()),
                 }
             }
         }
@@ -595,6 +597,18 @@ impl Inbox {
             let id = get_text(&op, "operation_id")?.to_owned();
             live.insert(id.clone());
             if op["status"] == "accepted" {
+                // Only unattempted work can inherit today's binding. Compare
+                // that concrete destination against earlier ambiguous writes.
+                if op["kind"] == "message_send" && op["destination"].is_null() {
+                    let Ok(dest) = self
+                        .session(&op["agent_session_id"])
+                        .and_then(|s| self.destination(&s))
+                    else {
+                        self.fail(&mut op, OFFLINE, false)?;
+                        continue;
+                    };
+                    self.write_op(&mut op, json!({"destination":dest}))?;
+                }
                 if !earlier
                     .iter()
                     .any(|other| blocked(other, &op["destination"]))
@@ -670,7 +684,8 @@ impl Inbox {
             op,
             json!({"status":"running","stage":"post_intent","instance":instance,"post_cwd":cwd}),
         )?;
-        let post = json!({"op":"send","project":s["workspace"]["project"],"sender":s["sender"],"recipient":s["route"],"body":op["message"],"key":op["downstream_key"],"mcp_operation_send":true});
+        let key = op.get("downstream_key").unwrap_or(&op["key_hash"]);
+        let post = json!({"op":"send","project":s["workspace"]["project"],"sender":s["sender"],"recipient":s["route"],"body":op["message"],"key":key,"mcp_operation_send":true});
         let msg = match crate::wire::request(&self.socket, &post, Duration::from_secs(15)) {
             Ok(m) => m,
             Err(e)

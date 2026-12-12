@@ -196,9 +196,23 @@ def run(binary, discover=False):
                 assert success(oracle.call("bridge_message_get", {"message_id": handle,
                                "cursor": body["next_cursor"]}))["body"] == "ng "
                 success(oracle.call("bridge_message_ack", {"message_id": handle}))
+                legacy = dict(message, idempotency_key="legacy-queued-001")
+                accepted = success(oracle.call("bridge_message_send", legacy))
+                queued = oracle.operation(accepted["operation_id"], policy["principal"])
+                assert queued["stage"] == "queued"
+                del queued["destination"], queued["downstream_key"]
+                with oracle.transaction():
+                    oracle.save(queued)
             finally:
                 oracle.close()
             with native(binary, broker, config) as rpc:
+                mid = receive(peer, broker, provider_id)
+                assert broker.call("lookup-message-key", key=queued["key_hash"])["message"]["id"] == mid
+                broker.call("reply", id=mid, body="OK", key="legacy-reply")
+                result = success(call(rpc, "bridge_operation_get", operation_id=queued["operation_id"],
+                                      wait_ms=5000))
+                assert result["status"] == "succeeded", result
+                assert success(call(rpc, "bridge_message_send", **legacy))["replayed"]
                 replay = success(call(rpc, "bridge_session_create", **creation))
                 assert replay["operation_id"] == created["operation_id"] and replay["replayed"]
                 assert success(call(rpc, "bridge_message_send", **message))["operation_id"] == sent["operation_id"]
