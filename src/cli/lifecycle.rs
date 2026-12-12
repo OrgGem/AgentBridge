@@ -457,11 +457,26 @@ pub(super) fn close(socket: &Path, args: Close) -> Result<i32, String> {
                     .clone(),
             );
         }
-        _ => {
-            return Err(
-                "Live Antigravity turn state must be verified before detaching the session".into(),
-            );
+        "agy" => {
+            // The public CLI reports an open App/CLI database as active, even
+            // between turns. Only an explicitly idle, exact ID proves detach
+            // is safe. A hook observation alone is historical.
+            let inventory = crate::adapters::agy_sessions("agy", timeout)?;
+            let session = inventory.iter().find(|row| row["id"] == *sid).ok_or(
+                "The registered Antigravity conversation is absent from the CLI inventory",
+            )?;
+            if session["status"] != "idle" {
+                return Err(
+                    "Antigravity reports this conversation as active. The route was kept.".into(),
+                );
+            }
+            result["method"] = json!("detach");
+            result["closed"] = json!(true);
+            result["host"] = json!("agy");
+            result["resumable"] = json!(true);
+            result["note"] = json!("The conversation remains in Antigravity and can be resumed.");
         }
+        _ => return Err("Unsupported transport for close".into()),
     }
     if args.archive && result["archived"] != true {
         result["retro_recorded"] = json!(false);

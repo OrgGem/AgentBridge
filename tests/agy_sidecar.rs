@@ -65,6 +65,46 @@ exit "$EXIT"
     let sid = Uuid::new_v4().to_string();
     call(json!({"op":"register","project":"demo","name":"source","cwd":dir})).unwrap();
     call(json!({"op":"register","project":"demo","name":"editor","transport":"agy","session":sid,"cwd":dir})).unwrap();
+    // Plain close uses the read-only provider inventory. It must not
+    // infer idleness from a hook event or a different conversation.
+    let agy = dir.join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+[ "$*" = "conversations list --limit 0" ] || exit 1
+echo "Saved conversations: 1"
+echo "$ID  1.3 MB  2026-11-20 14:30  $STATUS  Test"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let idle = Uuid::new_v4().to_string();
+    call(json!({"op":"register","project":"demo","name":"other","transport":"agy","session":idle,"cwd":dir})).unwrap();
+    let close = |id: &str, status: &str| {
+        cli()
+            .env("PATH", &dir)
+            .env("ID", id)
+            .env("STATUS", status)
+            .args([
+                "close",
+                "other",
+                "--project",
+                "demo",
+                "--no-retro",
+                "fixture",
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(!close(&sid, "idle").status.success());
+    assert!(!close(&idle, "active").status.success());
+    let out = close(&idle, "idle");
+    assert!(out.status.success(), "{out:?}");
+    let detached: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(detached["session"], idle);
+    assert_eq!(detached["method"], "detach");
+    assert_eq!(detached["archived"], false);
+    assert_eq!(detached["route_removed"], true);
     let offer = json!({"op":"agy-hook-next","name":"editor","project":"demo","session":sid,"workspaces":[dir]});
     let send = |key: &str| {
         let sent = call(json!({"op":"send","key":key,"sender":"source","recipient":"editor","project":"demo","body":"private-peer-text"})).unwrap();
