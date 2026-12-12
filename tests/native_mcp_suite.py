@@ -65,7 +65,21 @@ def executable(path, source):
     path.chmod(0o700)
 
 
-def run(binary):
+def receive(peer, broker, provider_id):
+    client, _ = peer.accept()
+    with client, client.makefile("rb") as pipe:
+        client.settimeout(5)
+        frame = json.load(pipe)
+    assert frame["session_id"] == provider_id
+    backend_id = re.search(r"Message: ([0-9a-f-]{36})", frame["message"]["content"])[1]
+    deadline = time.monotonic() + 5
+    while broker.call("show", id=backend_id)["state"] == "dispatching":
+        assert time.monotonic() < deadline, "Delivery receipt timed out"
+        time.sleep(.02)
+    return backend_id
+
+
+def run(binary, discover=False):
     with tempfile.TemporaryDirectory(prefix="ab-mcp-", dir="/tmp") as tmp:
         root = Path(tmp).resolve()
         home, commands = root / "home", root / "bin"
@@ -130,6 +144,26 @@ def run(binary):
                 models = success(call(rpc, "bridge_models_list", workspace_alias="demo", agent_type="agy"))
                 assert models["models"] == [{"id": "agy-test", "label": "Fixture Model"}]
                 assert models["supports_model_selection"] is False and models["default_model"] is None
+                if discover:
+                    record_path.write_text(json.dumps(record))
+                    rows = success(call(rpc, "bridge_sessions_list"))["sessions"]
+                    sid = next(r["agent_session_id"] for r in rows if r["agent_type"] == "claude")
+                    sent = success(call(rpc, "bridge_message_send", agent_session_id=sid,
+                                        idempotency_key="discovered-message-001", message="Hello"))
+                    mid = receive(peer, broker, provider_id)
+                    sender = broker.call("show", id=mid)["return_route"]["name"]
+                    broker.call("reply", id=mid, body="Answered", key="reply-first")
+                    result = success(call(rpc, "bridge_operation_get", operation_id=sent["operation_id"],
+                                          wait_ms=5000))
+                    assert result["status"] == "succeeded", result
+                    broker.call("send", project="demo", sender="source", recipient=sender,
+                                body="Independent", key="test-inbox-return")
+                    for filters in ({"agent_session_id": sid}, {}):
+                        inbox = success(call(rpc, "bridge_inbox_list", **filters))
+                        row = next(r for r in inbox["messages"] if r["agent_session_id"] == sid)
+                        body = success(call(rpc, "bridge_message_get", message_id=row["message_id"]))
+                        assert body["body"] == "Independent"
+                    return
                 created = success(call(rpc, "bridge_session_create", **creation))
                 assert success(call(rpc, "bridge_session_create", **creation))["replayed"]
                 operation = success(call(rpc, "bridge_operation_get", operation_id=created["operation_id"], wait_ms=5000))
@@ -143,16 +177,7 @@ def run(binary):
                 assert success(call(rpc, "bridge_message_send", **message))["replayed"]
                 conflict = call(rpc, "bridge_message_send", **dict(message, message="Changed"))
                 assert conflict["error"]["code"] == "IDEMPOTENCY_CONFLICT"
-                client, _ = peer.accept()
-                with client, client.makefile("rb") as pipe:
-                    client.settimeout(5)
-                    frame = json.load(pipe)
-                assert frame["session_id"] == provider_id
-                backend_id = re.search(r"Message: ([0-9a-f-]{36})", frame["message"]["content"])[1]
-                deadline = time.monotonic() + 5
-                while broker.call("show", id=backend_id)["state"] == "dispatching":
-                    assert time.monotonic() < deadline, "Delivery receipt timed out"
-                    time.sleep(.02)
+                backend_id = receive(peer, broker, provider_id)
                 broker.call("reply", id=backend_id, body="Đồng ý 👋", key="answer-fixture")
                 result = success(call(rpc, "bridge_operation_get", operation_id=sent["operation_id"],
                                       wait_ms=5000, max_chars=4))["result"]
@@ -192,3 +217,4 @@ def run(binary):
 
 if __name__ == "__main__":
     run(sys.argv[1])
+    run(sys.argv[1], discover=True)

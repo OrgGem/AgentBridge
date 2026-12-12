@@ -720,10 +720,24 @@ impl Inbox {
                 return self.fail(op, UNKNOWN, true);
             }
         };
+        // Publish the owned return route with the dispatch receipt. A pinned
+        // session belongs to the configuration, not the owned-session table.
+        let tx = self.db.unchecked_transaction().map_err(|_| FULL)?;
+        if s["pinned"] != true {
+            let changed = tx.execute(
+                "UPDATE owned_sessions SET doc=json_set(doc,'$.registered',json('true'),'$.last_activity_at',?1)
+                 WHERE principal=?2 AND id=?3",
+                params![stamp(),self.config["principal"].as_str(),s["id"].as_str()]
+            ).map_err(|_| FULL)?;
+            if changed != 1 {
+                return Err(FULL);
+            }
+        }
         self.write_op(
             op,
             json!({"stage":"observing","backend_message_state":state}),
-        )
+        )?;
+        tx.commit().map_err(|_| FULL)
     }
 
     fn create(&self, op: &mut Value, instance: Value) -> Result<(), Fault> {
