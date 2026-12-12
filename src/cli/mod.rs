@@ -432,12 +432,26 @@ pub fn run(socket: &Path, cmd: Command) -> Result<i32, String> {
                 .ok()
                 .filter(|t| !t.is_zero())
                 .ok_or("Timeout must be a finite positive number")?;
+            let start = std::time::Instant::now();
             let message = wire::request(
                 socket,
                 &json!({"op":"show","id":id}),
                 budget.min(RPC_TIMEOUT),
             )?;
-            let result = adapters::deliver(socket, &message, budget, dry_run)?;
+            let result = match adapters::deliver_detailed(
+                socket,
+                &message,
+                budget.saturating_sub(start.elapsed()),
+                dry_run,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    let mut fields = e.details.ok_or_else(|| e.message.clone())?;
+                    fields["error"] = json!(e.message);
+                    wire::output(&fields)?;
+                    return Ok(1);
+                }
+            };
             let failed = matches!(result["state"].as_str(), Some("failed" | "uncertain"))
                 || result["reason"] == "archived";
             wire::output(&result)?;

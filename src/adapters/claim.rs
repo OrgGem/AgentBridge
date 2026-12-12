@@ -11,7 +11,7 @@ pub(super) fn acquire(
     mid: &str,
     deadline: Instant,
     auto: Option<&str>,
-) -> Result<(Option<String>, Option<Value>), String> {
+) -> Result<(Option<String>, Option<Value>), DeliveryError> {
     let budget = || {
         remaining(deadline)
             .map(|d| d.min(BROKER_TIME))
@@ -19,7 +19,7 @@ pub(super) fn acquire(
     };
     let claim = || claim_peer(socket, mid, budget()?, auto);
     match claim() {
-        Err(e) if auto.is_none() && e.starts_with(BUSY) => (),
+        Err(e) if auto.is_none() && e.message.starts_with(BUSY) => (),
         result => return result.map(|token| (token, None)),
     }
     let waiting = rpc(socket, mid, "show", json!({}), budget()?)?;
@@ -57,12 +57,15 @@ pub(super) fn acquire(
             "submitted" | "received" | "in_progress" | "answered" | "done"
         ) {
             match claim() {
-                Err(e) if e.starts_with(BUSY) => state = "superseded by another delivery".into(),
+                Err(e) if e.message.starts_with(BUSY) => {
+                    state = "superseded by another delivery".into()
+                }
                 result => return result.map(|token| (token, Some(json!({"id":id,"state":state})))),
             }
         }
     }
     let reason = format!("{note} ({state}); not sent. Deliver it once the session is live");
+    let mut details = json!({"id":mid,"note":reason,"push_failed":true});
     match rpc(
         socket,
         mid,
@@ -70,9 +73,18 @@ pub(super) fn acquire(
         json!({"note":reason}),
         budget()?,
     ) {
-        Err(e) if e != "Unknown operation" => Err(e),
-        _ => Err(reason),
+        Ok(r) => details["noted"] = json!(r["noted"] == true),
+        Err(e) if e == "Unknown operation" => {
+            details["noted"] = json!(false);
+            details["note_scope"] = json!("local");
+        }
+        Err(e) => return Err(e.into()),
     }
+    details["state"] = rpc(socket, mid, "show", json!({}), budget()?)?["state"].clone();
+    Err(DeliveryError {
+        message: reason,
+        details: Some(details),
+    })
 }
 
 fn claim_peer(
@@ -80,7 +92,7 @@ fn claim_peer(
     mid: &str,
     window: Duration,
     auto: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, DeliveryError> {
     let token = Uuid::new_v4().to_string();
     let end = Instant::now() + window;
     let admit = wire::monotonic()? + window.as_secs_f64();
@@ -91,17 +103,20 @@ fn claim_peer(
     match wire::request_detailed(socket, &fields, window) {
         Ok(claim) if claim["dispatch_claim"] == token => return Ok(Some(token)),
         Err(wire::Error::Protocol(e)) if e == "Unknown operation" && auto.is_none() => {
-            let old = rpc(
+            let old = json!({"op":"claim","id":mid,"guarded":true});
+            return match wire::request_detailed(
                 socket,
-                mid,
-                "claim",
-                json!({"guarded":true}),
+                &old,
                 remaining(end).map_err(|_| "Delivery timed out")?,
-            )?;
-            return confirmed_claim(&old, mid);
+            ) {
+                Ok(value) => confirmed_claim(&value, mid)
+                    .map_err(|_| DeliveryError::unconfirmed(mid, "claim")),
+                Err(wire::Error::Protocol(e)) if !e.starts_with("Broker ") => Err(e.into()),
+                Err(_) => Err(DeliveryError::unconfirmed(mid, "claim")),
+            };
         }
-        Err(wire::Error::Connect(e)) => return Err(e),
-        Err(wire::Error::Protocol(e)) if !e.starts_with("Broker ") => return Err(e),
+        Err(wire::Error::Connect(e)) => return Err(e.into()),
+        Err(wire::Error::Protocol(e)) if !e.starts_with("Broker ") => return Err(e.into()),
         _ => {}
     }
     // A disconnected RPC can still be admitted. Once the admission window has
@@ -114,12 +129,12 @@ fn claim_peer(
         json!({"admit_until":admit,"claim_token":token}),
         Duration::from_secs(2),
     );
-    if released.is_ok_and(|r| r["released"] == true) {
-        return Err(format!(
-            "Delivery claim for {mid} was released before any peer write"
-        ));
+    match released.ok().and_then(|r| r["released"].as_bool()) {
+        Some(true) => Err(DeliveryError {
+            message: format!("Delivery claim for {mid} was released before any peer write"),
+            details: Some(json!({"id":mid,"state":"pending","push_failed":true})),
+        }),
+        Some(false) => Err(DeliveryError::unconfirmed(mid, "claim")),
+        None => Err(DeliveryError::unconfirmed(mid, "claim-release")),
     }
-    Err(format!(
-        "Delivery claim for {mid} was not confirmed; inspect its state"
-    ))
 }

@@ -102,6 +102,10 @@ fn delivery_state(socket: &Path, id: &str, post: Option<&Value>) -> Value {
 }
 
 pub fn push_if_peer(socket: &Path, message: Value) -> Result<Value, String> {
+    push_detailed(socket, message).map_err(|e| e.message)
+}
+
+fn push_detailed(socket: &Path, message: Value) -> Result<Value, adapters::DeliveryError> {
     let transport = message["route"]["transport"]
         .as_str()
         .ok_or("Broker returned no delivery transport")?;
@@ -111,7 +115,8 @@ pub fn push_if_peer(socket: &Path, message: Value) -> Result<Value, String> {
     if transport == "claude-peer" && message["state"] == "uncertain" {
         return Err(format!(
             "Claude delivery replay was not confirmed. Inspect message {id} before resolving."
-        ));
+        )
+        .into());
     }
     if message["reason"] == "archived" {
         return Err("Codex thread is archived. Message was not delivered.".into());
@@ -124,12 +129,12 @@ pub fn push_if_peer(socket: &Path, message: Value) -> Result<Value, String> {
     } else {
         RPC_TIMEOUT
     };
-    let mut delivered = adapters::deliver(socket, &message, timeout, false)?;
+    let mut delivered = adapters::deliver_detailed(socket, &message, timeout, false)?;
     if let Some(stale) = message.get("stale_deliveries") {
         delivered["stale_deliveries"] = stale.clone();
     }
     if matches!(delivered["state"].as_str(), Some("failed" | "uncertain")) {
-        return Err(format!("Delivery of message {id} was not confirmed"));
+        return Err(format!("Delivery of message {id} was not confirmed").into());
     }
     Ok(delivered)
 }
@@ -169,15 +174,17 @@ pub(super) fn post(
     let stale = sent.get("stale_deliveries").cloned();
     let uncertain_replay =
         sent["state"] == "uncertain" && sent["route"]["transport"] == "claude-peer";
-    let result = match push_if_peer(socket, sent) {
+    let result = match push_detailed(socket, sent) {
         Ok(m) => m,
         Err(e) => {
-            let mut result = delivery_state(socket, &id, None);
-            result["error"] = json!(e);
+            let mut result = e
+                .details
+                .unwrap_or_else(|| delivery_state(socket, &id, None));
+            result["error"] = json!(e.message);
             if uncertain_replay {
                 result["stage"] = json!("replay");
                 result["uncertain"] = json!(true);
-            } else {
+            } else if result["uncertain"] != true {
                 result["push_failed"] = json!(true);
             }
             if let Some(stale) = stale {

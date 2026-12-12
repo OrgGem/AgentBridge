@@ -94,6 +94,44 @@ fn rpc(
     wire::request(path, &fields, timeout)
 }
 
+#[derive(Debug)]
+pub(crate) struct DeliveryError {
+    pub message: String,
+    pub details: Option<Value>,
+}
+impl From<String> for DeliveryError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            details: None,
+        }
+    }
+}
+impl From<&str> for DeliveryError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+impl DeliveryError {
+    fn unconfirmed(id: &str, stage: &str) -> Self {
+        Self {
+            message: format!(
+                "Claude delivery {stage} was not confirmed. Inspect message {id} before resolving."
+            ),
+            details: Some(json!({"id":id,"state":"unknown","stage":stage,"uncertain":true})),
+        }
+    }
+}
+
+pub(crate) fn deliver_detailed(
+    socket: &Path,
+    message: &Value,
+    timeout: Duration,
+    dry_run: bool,
+) -> Result<Value, DeliveryError> {
+    dispatch(socket, message, timeout, dry_run, None, None)
+}
+
 /// Claim exactly once before the provider write. A missing settlement leaves the broker
 /// claim intact; only an operator can reconcile a potentially delivered message.
 pub fn deliver(
@@ -102,7 +140,7 @@ pub fn deliver(
     timeout: Duration,
     dry_run: bool,
 ) -> Result<Value, String> {
-    dispatch(socket, message, timeout, dry_run, None, None)
+    deliver_detailed(socket, message, timeout, dry_run).map_err(|e| e.message)
 }
 
 /// Send a broker-created control pointer only after a successful close-dispatch lookup.
@@ -117,7 +155,7 @@ pub fn deliver_close(
     {
         return Err("Expected a broker close operator handoff".into());
     }
-    dispatch(socket, message, timeout, false, None, Some(guarded))
+    dispatch(socket, message, timeout, false, None, Some(guarded)).map_err(|e| e.message)
 }
 
 pub(crate) fn auto_deliver(
@@ -139,6 +177,7 @@ pub(crate) fn auto_deliver(
         Some(instance),
         None,
     )
+    .map_err(|e| e.message)
 }
 
 fn confirmed_claim(claim: &Value, mid: &str) -> Result<Option<String>, String> {
@@ -160,7 +199,7 @@ fn dispatch(
     dry_run: bool,
     auto: Option<&str>,
     close: Option<bool>,
-) -> Result<Value, String> {
+) -> Result<Value, DeliveryError> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .filter(|_| !timeout.is_zero())
@@ -190,7 +229,7 @@ fn dispatch(
             if status["registered"] != true {
                 return Err(format!(
                     "Message {mid} is pending: the addressed Antigravity session has no enrolled PreInvocation hook"
-                ));
+                ).into());
             }
             let mut result = message.clone();
             result["delivery_mode"] = json!("pre-invocation-hook");
@@ -275,7 +314,7 @@ fn dispatch(
                 r["state"] = message["state"].clone();
                 r
             })
-            .map_err(|e| e.text().to_owned());
+            .map_err(|e| e.text().into());
     }
     let queue_accepted = result.as_ref().is_ok_and(|r| r["delivery_mode"] == "queue");
     let mut fields = match &result {
@@ -293,7 +332,9 @@ fn dispatch(
                 json!({"body":receipt["result"],"key":format!("cli-response:{mid}")}),
                 BROKER_TIME,
             ) {
-                Ok(_) => return rpc(socket, &mid, "show", json!({}), BROKER_TIME),
+                Ok(_) => {
+                    return rpc(socket, &mid, "show", json!({}), BROKER_TIME).map_err(Into::into);
+                }
                 // The reply may already be durable. finish respects a settled parent.
                 Err(_) => {
                     json!({"state":"uncertain","note":"Could not confirm the Claude reply; inspect the conversation before resolving"})
@@ -317,8 +358,23 @@ fn dispatch(
     if let Some(t) = token {
         fields["expect_dispatch_claim"] = json!(t);
     }
-    let mut saved = rpc(socket, &mid, "finish", fields, BROKER_TIME)
-        .map_err(|e| format!("Broker did not confirm settlement of {mid}: {e}"))?;
+    let finish_budget = if transport == "claude-peer" && fields["state"] == "pending" {
+        remaining(deadline)
+            .map_err(|_| DeliveryError::unconfirmed(&mid, "finish"))?
+            .min(BROKER_TIME)
+    } else {
+        BROKER_TIME
+    };
+    let mut saved = match rpc(socket, &mid, "finish", fields, finish_budget) {
+        Ok(saved)
+            if transport != "claude-peer" || (saved["id"] == mid && saved["state"].is_string()) =>
+        {
+            saved
+        }
+        _ if transport == "claude-peer" => return Err(DeliveryError::unconfirmed(&mid, "finish")),
+        Err(e) => return Err(format!("Broker did not confirm settlement of {mid}: {e}").into()),
+        Ok(_) => unreachable!(),
+    };
     if saved["codex_queue_read"] == "retrieved"
         || (result.is_err()
             && close.is_some()
@@ -331,15 +387,14 @@ fn dispatch(
             "{} (message {mid}, state {})",
             e.text(),
             saved["state"].as_str().unwrap_or("unknown")
-        ));
+        )
+        .into());
     }
     if !matches!(
         saved["state"].as_str(),
         Some("submitted" | "received" | "in_progress" | "answered" | "done")
     ) {
-        return Err(format!(
-            "Broker did not confirm delivery of {mid}; inspect its state"
-        ));
+        return Err(format!("Broker did not confirm delivery of {mid}; inspect its state").into());
     }
     if let Some(w) = wake {
         saved["wake"] = w;
