@@ -219,3 +219,31 @@ fn compact_idempotency_fingerprint_matches_python_for_a_fractional_deadline() {
         "04e6bdd2c1fe3ba9a95d7d792b97a2144e602e53f930db2ff78dc3e18d5fdc13"
     );
 }
+
+#[test]
+fn agy_hook_skips_expired_requests_without_claiming_them() {
+    let dir = directory();
+    let mut s = State::load(dir.path(), 5, false, false).unwrap();
+    register(&mut s, dir.path(), "first");
+    let sid = uuid();
+    s.action(&json!({"op":"register","project":"demo","name":"second",
+        "cwd":dir.path(),"transport":"agy","session":sid}))
+        .unwrap();
+    let mut request = send();
+    request["op"] = json!("send-with-retention");
+    request["reply_deadline_seconds"] = json!(1);
+    let old = s.action(&request).unwrap()["id"].clone();
+    s.message_mut(old.as_str().unwrap()).unwrap()["reply_deadline_at"] = json!(seconds() - 1.);
+    let mut next = send();
+    next["key"] = json!("two");
+    let fresh = s.action(&next).unwrap();
+    let hook = json!({"op":"agy-hook-next","name":"second","project":"demo",
+        "workspaces":[dir.path()],"session":sid});
+    assert_eq!(s.action(&hook).unwrap()["id"], fresh["id"]);
+    assert!(s.action(&hook).unwrap().is_null());
+    assert!(
+        s.action(&json!({"op":"claim","id":old}))
+            .unwrap_err()
+            .contains("expired")
+    );
+}

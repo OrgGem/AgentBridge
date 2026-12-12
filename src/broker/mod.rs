@@ -99,14 +99,18 @@ fn pushed(route: &Value) -> bool {
         Some("codex" | "agy" | "claude-peer")
     )
 }
+fn expired(m: &Value, current: f64) -> bool {
+    m["reply_deadline_at"].as_f64().is_some_and(|deadline| {
+        current >= deadline && !m["completed_at"].as_f64().is_some_and(|t| t <= deadline)
+    })
+}
 fn public(mut m: Value) -> Value {
     for key in ["dispatch_claim", "dispatch_claim_deadline", "auto_delivery"] {
         remove(&mut m, key);
     }
     if let Some(deadline) = m["reply_deadline_at"].as_f64() {
         let state = m["state"].as_str().unwrap_or("");
-        let expired =
-            seconds() >= deadline && !m["completed_at"].as_f64().is_some_and(|t| t <= deadline);
+        let expired = expired(&m, seconds());
         let late = state == "answered"
             && m["last_reply_at"]
                 .as_f64()

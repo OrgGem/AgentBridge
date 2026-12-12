@@ -521,7 +521,7 @@ impl State {
         {
             return Err("Automatic delivery is no longer eligible".into());
         }
-        if public(m.clone())["request_status"] == "expired" {
+        if expired(m, seconds()) {
             return Err("Request reply deadline expired; delivery is not retried".into());
         }
         if m["state"] != "pending" {

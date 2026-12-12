@@ -137,6 +137,7 @@ impl State {
                     .map(str::to_owned),
             },
         );
+        let current = seconds();
         let Some(id) = self
             .mail
             .messages
@@ -145,6 +146,7 @@ impl State {
                 m["state"] == "pending"
                     && m.get("close_request").is_none()
                     && m["body_expired"] != true
+                    && !expired(m, current)
                     && same(
                         &m["route"],
                         &route,
