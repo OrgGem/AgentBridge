@@ -105,6 +105,8 @@ If the result is `pending_self_archive`, inspect the returned `finish_command`. 
 
 Configure a stdio client to launch `agent-bridge-mcp`. Pass `--socket PATH` for a custom socket. The default profile exposes `bridge_status`. `--phase1-config FILE` selects the private, single-owner stdio profile and its scoped tools. The server supports MCP 2025-11-25, 2025-06-18 and 2025-03-26. The private stdio profile also supports opt-in 2026-07-28 metadata, cancellation and Events. Event subscriptions use macOS Keychain. The private owner configuration, ledger and workspace aliases are described in the MCP reference. [MCP reference](remote-mcp.md)
 
+In the private profile, `bridge_sessions_list` can discover multiple Antigravity conversations in an authorized workspace. Discovery skips a conversation if more than one eligible name refers to its UUID. Use its opaque `agent_session_id` with `bridge_message_send` after the hook enrolls. The bridge verifies the project, workspace and existing recipient route, and registers only a return address. Hook enrollment does not reveal whether the app is idle, so the list can still show `unavailable`. Check `bridge_operation_get` for the matching reply. Delivery alone does not complete the operation.
+
 For a local status endpoint, run `agent-bridge-mcp --http 3000`. The listener binds to `127.0.0.1` and reports the URL ending in `/mcp`.
 
 ## Supervised native releases on macOS

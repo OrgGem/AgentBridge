@@ -54,3 +54,19 @@ fn claude_waits_only_for_confirmed_predecessors() {
         .expect("Python 3.10+ is required for the isolated Claude fixture");
     assert!(status.success(), "Claude delivery fixture failed");
 }
+
+#[test]
+fn mcp_sends_to_the_enrolled_antigravity_route() {
+    let status = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_agy_mcp.py"
+        ))
+        .args([
+            env!("CARGO_BIN_EXE_agent-bridge"),
+            env!("CARGO_BIN_EXE_agent-bridge-mcp"),
+        ])
+        .status()
+        .expect("Python 3.10+ is required for the isolated Antigravity fixture");
+    assert!(status.success(), "Antigravity MCP fixture failed");
+}

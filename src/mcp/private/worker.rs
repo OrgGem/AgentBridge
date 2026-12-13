@@ -22,6 +22,11 @@ impl Purpose {
         matches!(self, Self::Send | Self::PrepareSend)
     }
 }
+struct Verified {
+    status: &'static str,
+    // Pin an enrolled Antigravity endpoint through the broker commit.
+    agy_route: Option<Value>,
+}
 type Fault = &'static str;
 const UNKNOWN: Fault = "DELIVERY_UNKNOWN";
 const FULL: Fault = "CAPACITY_EXCEEDED";
@@ -325,7 +330,7 @@ impl Inbox {
         dest: &Value,
         allow_missing: bool,
         purpose: Purpose,
-    ) -> Result<&'static str, Fault> {
+    ) -> Result<Verified, Fault> {
         let sid = get_text(s, "uuid")?;
         let cwd = s
             .get("cwd")
@@ -343,20 +348,27 @@ impl Inbox {
         let project = &s["workspace"]["project"];
         let target = json!({"project":project,"name":s["route"],"session":sid,"transport":transport,"cwd":cwd});
         let sender = json!({"project":project,"name":s["sender"],"session":null,"transport":"realtime","cwd":cwd});
+        let mut agy_route = None;
         for expected in [&target, &sender] {
             match rows.iter().find(|r| r["name"] == expected["name"]) {
                 Some(row)
                     if ["project", "name", "session", "transport", "cwd"]
                         .iter()
-                        .all(|k| row[k] == expected[k]) => {}
+                        .all(|k| row[k] == expected[k]) =>
+                {
+                    if expected["transport"] == "agy" {
+                        agy_route = Some(row.clone());
+                    }
+                }
                 None if allow_missing
-                    && !(s["pinned"] == true && expected["name"] == s["route"]) => {}
+                    && !((s["pinned"] == true || transport == "agy")
+                        && expected["name"] == s["route"]) => {}
                 _ => return Err(BINDING_CONFLICT),
             }
         }
         let bound = s["pinned"] == true || s["registered"] == true;
         let status = match transport {
-            "agy" if s["pinned"] == true => {
+            "agy" if s["pinned"] == true || s["discovered"] == true => {
                 let mut probe = target.clone();
                 probe["op"] = json!("agy-hook-status");
                 if self.rpc(&probe)?["registered"] != true {
@@ -437,7 +449,7 @@ impl Inbox {
                 }
             }
         }
-        Ok(status)
+        Ok(Verified { status, agy_route })
     }
 
     fn workspace<'a>(&'a self, args: &Value) -> Result<(&'a Value, String), Fault> {
@@ -671,14 +683,15 @@ impl Inbox {
             Ok(_) => return self.fail(op, BINDING_CONFLICT, false),
             Err(code) => return self.fail(op, code, false),
         };
-        if let Err(code) = self.verify(
+        let verified = match self.verify(
             &s,
             &dest,
             s["pinned"] == true || s["discovered"] == true,
             Purpose::PrepareSend,
         ) {
-            return self.fail(op, code, false);
-        }
+            Ok(verified) => verified,
+            Err(code) => return self.fail(op, code, false),
+        };
         let cwd = s
             .get("cwd")
             .filter(|v| !v.is_null())
@@ -688,9 +701,23 @@ impl Inbox {
             json!({"status":"running","stage":"post_intent","instance":instance,"post_cwd":cwd}),
         )?;
         let key = op.get("downstream_key").unwrap_or(&op["key_hash"]);
-        let post = json!({"op":"send","project":s["workspace"]["project"],"sender":s["sender"],"recipient":s["route"],"body":op["message"],"key":key,"mcp_operation_send":true});
+        let mut post = json!({"op":"send","project":s["workspace"]["project"],"sender":s["sender"],"recipient":s["route"],"body":op["message"],"key":key,"mcp_operation_send":true});
+        if let Some(route) = verified.agy_route {
+            post["op"] = json!("send-if-current");
+            post["expected_recipient"] = route;
+        }
         let msg = match crate::wire::request(&self.socket, &post, Duration::from_secs(15)) {
             Ok(m) => m,
+            Err(e)
+                if post["op"] == "send-if-current"
+                    && matches!(
+                        e.as_str(),
+                        "Expected recipient route changed; no message was posted"
+                            | "Unregistered endpoint"
+                    ) =>
+            {
+                return self.fail(op, BINDING_CONFLICT, false);
+            }
             Err(e)
                 if e == "Codex route is closing"
                     || e == "In-memory message limit reached: no evictable terminal messages; pending or protected work is retained"
@@ -1212,7 +1239,7 @@ impl Inbox {
             let state = if ops.iter().any(|o|o["agent_session_id"]==*id) {
                 "busy"
             } else {
-                dest.as_ref().ok().and_then(|d|self.verify(s,d,s["pinned"]==true || s["discovered"]==true,Purpose::Availability).ok()).unwrap_or("unavailable")
+                dest.as_ref().ok().and_then(|d|self.verify(s,d,s["pinned"]==true || s["discovered"]==true,Purpose::Availability).ok()).map(|v|v.status).unwrap_or("unavailable")
             };
             let metadata = s["uuid"].as_str().and_then(|u|live_metadata.get(u));
             let field = |key: &str| s.get(key).filter(|v|!v.is_null())

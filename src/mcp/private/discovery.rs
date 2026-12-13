@@ -33,6 +33,7 @@ impl Inbox {
         let mut candidates: BTreeMap<(String, String), Value> = BTreeMap::new();
         let mut routes = BTreeMap::new();
         let mut latest = BTreeMap::new();
+        let mut agy_ids = BTreeSet::new();
         let projects: BTreeSet<_> = self.config["workspaces"]
             .as_object()
             .unwrap()
@@ -68,6 +69,19 @@ impl Inbox {
                 let key = (kind.to_owned(), id.to_string());
                 let row = json!({"uuid":id,"agent_type":kind,"transport":r["transport"],"cwd":cwd,"alias":alias,"workspace":workspace,
                     "title":null,"route_name":name,"created_at":null,"last_activity_at":null,"observed_at":Utc::now().to_rfc3339()});
+                if kind == "agy" {
+                    // Only the original named endpoint has a PreInvocation hook.
+                    // Never choose between aliases for the same conversation.
+                    if workspace["project"] != project || r["project"] != project {
+                        continue;
+                    }
+                    if agy_ids.insert(id) {
+                        candidates.insert(key, row);
+                    } else {
+                        candidates.remove(&key);
+                    }
+                    continue;
+                }
                 latest.insert((alias.to_owned(), kind.to_owned()), (key.clone(), row));
                 routes.insert(key, name.to_owned());
             }
@@ -157,7 +171,11 @@ impl Inbox {
                 ]));
                 let sid = format!("as_{}", &hash[..32]);
                 s["id"] = json!(sid);
-                s["route"] = json!(format!("mcp-{}", &hash[32..48]));
+                s["route"] = if kind == "agy" {
+                    s["route_name"].clone()
+                } else {
+                    json!(format!("mcp-{}", &hash[32..48]))
+                };
                 s["sender"] = json!(format!("mcp-{}", &hash[48..64]));
                 s["principal"] = self.config["principal"].clone();
                 s["registered"] = json!(false);
