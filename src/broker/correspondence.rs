@@ -764,10 +764,8 @@ impl State {
     fn auto_eligible(&self, m: &Value, current: f64) -> bool {
         m["state"] == "pending"
             && m["auto_delivery"] == "ready"
-            && matches!(
-                m["route"]["transport"].as_str(),
-                Some("codex" | "claude-peer")
-            )
+            && pushed(&m["route"])
+            && (m["route"]["transport"] != "agy" || m["route"]["channel"].is_null())
             && m["body_expired"] != true
             && m["codex_hook_offer_recorded"] != true
             && m["delivered_at"].is_null()
@@ -778,7 +776,7 @@ impl State {
             && self.current_route_is(&m["route"])
             && self.current_route_is(&m["return_route"])
     }
-    pub(super) fn auto_candidate(&self) -> Option<Value> {
+    pub(super) fn auto_candidate(&self, sidecar_enabled: bool) -> Option<Value> {
         let current = seconds();
         let blocked: HashSet<_> = self
             .mail
@@ -803,6 +801,9 @@ impl State {
                     m["route"]["transport"].as_str(),
                     m["route"]["session"].as_str(),
                 )) && self.auto_eligible(m, current)
+                    // Hook-only mail must not starve later push candidates.
+                    && (m["route"]["transport"] != "agy"
+                        || (sidecar_enabled && self.agy_enrolled(&m["route"])))
             })
             .cloned()
             .map(public)

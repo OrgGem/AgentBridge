@@ -33,17 +33,10 @@ pub fn agy_notice(socket: &Path, mid: &str, session: &str) -> Result<String, Str
     ))
 }
 
-// https://antigravity.google/docs/sidecars/#agentapi
-pub(super) fn deliver(
-    socket: &Path,
-    message: &Value,
-    deadline: Instant,
-    dry_run: bool,
-) -> Result<Value, String> {
-    use super::{BROKER_TIME, Failure, remaining, rpc, uuid_field};
+pub(crate) fn agy_sidecar() -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
 
-    let exe = std::env::var_os("AGENT_BRIDGE_AGY_AGENTAPI")
+    std::env::var_os("AGENT_BRIDGE_AGY_AGENTAPI")
         .map(PathBuf::from)
         .filter(|path| {
             path.is_absolute()
@@ -54,6 +47,18 @@ pub(super) fn deliver(
                         && (m.uid() == 0 || m.uid() == unsafe { libc::getuid() })
                 })
         })
+}
+
+// https://antigravity.google/docs/sidecars/#agentapi
+pub(super) fn deliver(
+    socket: &Path,
+    message: &Value,
+    deadline: Instant,
+    dry_run: bool,
+    auto: Option<&str>,
+) -> Result<Value, String> {
+    use super::{BROKER_TIME, Failure, remaining, rpc, uuid_field};
+    let exe = agy_sidecar()
         .ok_or("AGENT_BRIDGE_AGY_AGENTAPI must point to an absolute trusted executable")?;
     let route = &message["route"];
     let mid = uuid_field(message, "id")?;
@@ -76,6 +81,9 @@ pub(super) fn deliver(
     };
     let check = |token: Option<&str>| -> Result<(), String> {
         let mut args = json!({"sidecar":true});
+        if let Some(instance) = auto {
+            args["auto_delivery_instance"] = json!(instance);
+        }
         if let Some(token) = token {
             args["expect_dispatch_claim"] = json!(token);
         }
@@ -89,7 +97,11 @@ pub(super) fn deliver(
     if dry_run {
         return Ok(json!({"id":mid,"state":"pending","delivery_mode":"agy-sidecar","sent":false}));
     }
-    let claim = rpc(socket, &mid, "claim", json!({"guarded":true}), budget()?)?;
+    let mut fields = json!({"guarded":true});
+    if let Some(instance) = auto {
+        fields["auto_delivery_instance"] = json!(instance);
+    }
+    let claim = rpc(socket, &mid, "claim", fields, budget()?)?;
     let token = uuid_field(&claim, "dispatch_claim")?;
     let push = check(Some(&token))
         .map_err(|_| {

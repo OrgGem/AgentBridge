@@ -81,6 +81,8 @@ agent-bridge deliver MESSAGE_ID
 
 The adapter checks the route and claim, then calls `agentapi send-message` with a fixed retrieval notice. Peer text stays in the broker. The sidecar path does not accept channel destinations. A possible write with an unconfirmed outcome requires inspection with `agent-bridge show MESSAGE_ID`. There is no automatic resend.
 
+For background delivery, set the same variable **when starting the broker** inside the configured sidecar. Setting it only on the CLI enables manual delivery. Every 30 seconds the broker checks for eligible mail. It can make one automatic attempt on a direct message aged at least 60 seconds and less than one hour if both original routes are still open, the hook enrollment is current and no previous attempt could have written to the peer. Without a configured sidecar, the hook continues to collect pending mail at the next invocation.
+
 Plain `close NAME --project PROJECT --no-retro REASON` can detach a registered session when [the read-only conversation inventory](https://antigravity.google/docs/cli/conversations/#listing-saved-conversations) reports its exact UUID as `idle`. An open database can be `active` between turns. The bridge keeps the route if it cannot prove idleness. Detaching leaves the conversation available in Antigravity.
 
 ### Claude Code usage reports

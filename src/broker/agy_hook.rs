@@ -14,10 +14,33 @@ pub(super) struct Hooks {
     routes: HashMap<(String, String), Seen>,
 }
 
+const ENROLLMENT_TTL: Duration = Duration::from_secs(86400);
+
 impl State {
+    fn enrolled_hook(&self, route: &Value) -> Option<&Seen> {
+        let key = (
+            route["project"].as_str()?.to_owned(),
+            route["name"].as_str()?.to_owned(),
+        );
+        self.agy_hooks.routes.get(&key).filter(|seen| {
+            seen.at.elapsed() < ENROLLMENT_TTL
+                && route["transport"] == "agy"
+                && !self.dropped(route)
+                && same(
+                    &seen.route,
+                    route,
+                    &["name", "project", "cwd", "session", "transport"],
+                )
+        })
+    }
+
+    pub(super) fn agy_enrolled(&self, route: &Value) -> bool {
+        self.enrolled_hook(route).is_some()
+    }
+
     pub(super) fn agy_hook_action(&mut self, op: &str, a: &Value) -> Result<Value> {
         let hooks = &mut self.agy_hooks.routes;
-        hooks.retain(|_, seen| seen.at.elapsed() < Duration::from_secs(86400));
+        hooks.retain(|_, seen| seen.at.elapsed() < ENROLLMENT_TTL);
         if op == "agy-hook-sessions" {
             let mut rows = Vec::new();
             for item in self.agy_hooks.routes.values() {
@@ -49,6 +72,12 @@ impl State {
                         }
                         None => m["state"] == "pending" && self.blocker(&m["route"]).is_none(),
                     };
+                    if let Some(instance) = a.get("auto_delivery_instance")
+                        && (instance != &self.instance
+                            || !self.current_route_is(&m["return_route"]))
+                    {
+                        return Err("Automatic delivery is no longer eligible".into());
+                    }
                     if !owned
                         || !m["route"]["channel"].is_null()
                         || m["body_expired"] == true
@@ -76,20 +105,7 @@ impl State {
                 }
                 route
             };
-            let key = (
-                req(&route, "project")?.to_owned(),
-                req(&route, "name")?.to_owned(),
-            );
-            let seen = self.agy_hooks.routes.get(&key).filter(|s| {
-                route["transport"] == "agy"
-                    && !self.dropped(&route)
-                    && same(
-                        &s.route,
-                        &route,
-                        &["name", "project", "cwd", "session", "transport"],
-                    )
-            });
-            return Ok(if let Some(s) = seen {
+            return Ok(if let Some(s) = self.enrolled_hook(&route) {
                 if a["sidecar"] == true && a.get("id").is_some() {
                     json!({"registered":true,"id":a["id"],"route":route})
                 } else {

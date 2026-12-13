@@ -9,6 +9,7 @@ pub(crate) use codex_queue::{ArchiveQueue, DesktopQueue, QueueSubmission, deskto
 mod codex_queue_open;
 pub use codex_open::{open_codex, open_codex_with_options};
 mod process;
+pub(crate) use agy::agy_sidecar;
 pub use agy::{agy_notice, agy_sessions};
 pub use claude::{claude_live_records, claude_peer_session, verify_claude_pid};
 pub use codex::{codex_model, codex_models};
@@ -166,7 +167,7 @@ pub(crate) fn auto_deliver(
 ) -> Result<Value, String> {
     if !matches!(
         message["route"]["transport"].as_str(),
-        Some("codex" | "claude-peer")
+        Some("codex" | "claude-peer" | "agy")
     ) {
         return Err("Unsupported automatic delivery transport".into());
     }
@@ -232,8 +233,8 @@ fn dispatch(
                     "Message {mid} is pending: the addressed Antigravity session has no enrolled PreInvocation hook"
                 ).into());
             }
-            if auto.is_none() && std::env::var_os("AGENT_BRIDGE_AGY_AGENTAPI").is_some() {
-                return agy::deliver(socket, message, deadline, dry_run).map_err(Into::into);
+            if auto.is_some() || std::env::var_os("AGENT_BRIDGE_AGY_AGENTAPI").is_some() {
+                return agy::deliver(socket, message, deadline, dry_run, auto).map_err(Into::into);
             }
             let mut result = message.clone();
             result["delivery_mode"] = json!("pre-invocation-hook");

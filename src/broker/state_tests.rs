@@ -97,13 +97,13 @@ fn new_automatic_delivery_requires_both_original_routes_and_consumes_attempt() {
     s.action(&registration).unwrap();
     let sent = s.action(&send()).unwrap();
     let mid = sent["id"].as_str().unwrap();
-    assert!(s.auto_candidate().is_none());
+    assert!(s.auto_candidate(false).is_none());
     s.message_mut(mid).unwrap()["created"] =
         json!((Utc::now() - chrono::Duration::minutes(2)).to_rfc3339());
-    assert_eq!(s.auto_candidate().unwrap()["id"], mid);
+    assert_eq!(s.auto_candidate(false).unwrap()["id"], mid);
     s.action(&json!({"op":"unregister","project":"demo","name":"first"}))
         .unwrap();
-    assert!(s.auto_candidate().is_none());
+    assert!(s.auto_candidate(false).is_none());
     assert!(
         s.action(
             &json!({"op":"claim","id":mid,"guarded":true,"auto_delivery_instance":s.instance})
@@ -114,9 +114,9 @@ fn new_automatic_delivery_requires_both_original_routes_and_consumes_attempt() {
     let claim = s
         .action(&json!({"op":"claim","id":mid,"guarded":true,"auto_delivery_instance":s.instance}))
         .unwrap();
-    assert!(s.auto_candidate().is_none());
+    assert!(s.auto_candidate(false).is_none());
     s.action(&json!({"op":"finish","id":mid,"state":"pending","event":"push_failed","note":"receiver unavailable","expect_dispatch_claim":claim["dispatch_claim"]})).unwrap();
-    assert!(s.auto_candidate().is_none());
+    assert!(s.auto_candidate(false).is_none());
 }
 #[test]
 fn native_failure_reservations_refuse_intervening_input_and_survive_restart() {
@@ -252,4 +252,70 @@ fn agy_hook_skips_expired_requests_without_claiming_them() {
             .unwrap_err()
             .contains("expired")
     );
+}
+
+#[test]
+fn agy_automatic_claim_is_single_use_and_keeps_the_hook_path() {
+    let dir = directory();
+    let mut s = State::load(dir.path(), 8, false, false).unwrap();
+    register(&mut s, dir.path(), "first");
+    let sid = uuid();
+    s.action(&json!({"op":"register","project":"demo","name":"second",
+        "cwd":dir.path(),"transport":"agy","session":sid}))
+        .unwrap();
+    let hook = json!({"op":"agy-hook-next","name":"second","project":"demo",
+        "workspaces":[dir.path()],"session":sid});
+    assert!(s.action(&hook).unwrap().is_null());
+    let msg = s.action(&send()).unwrap();
+    let id = msg["id"].as_str().unwrap();
+    let claim = json!({"op":"claim","id":id,"guarded":true,"auto_delivery_instance":s.instance});
+    assert!(s.action(&claim).is_err());
+    s.message_mut(id).unwrap()["created"] =
+        json!((Utc::now() - chrono::Duration::seconds(90)).to_rfc3339());
+    assert!(s.auto_candidate(false).is_none());
+    assert_eq!(s.auto_candidate(true).unwrap()["id"], id);
+    let mut stale = claim.clone();
+    stale["auto_delivery_instance"] = json!(uuid());
+    assert!(s.action(&stale).is_err());
+    let token = s.action(&claim).unwrap()["dispatch_claim"].clone();
+    assert!(token.is_string());
+    assert!(s.action(&hook).unwrap().is_null());
+    s.action(&json!({"op":"finish","id":id,"state":"pending","event":"push_failed","note":"before write","expect_dispatch_claim":token})).unwrap();
+    assert!(s.action(&claim).is_err());
+    assert!(s.auto_candidate(true).is_none());
+    assert_eq!(s.action(&hook).unwrap()["id"], id);
+}
+
+#[test]
+fn hook_only_and_expired_agy_mail_do_not_starve_other_destinations() {
+    let dir = directory();
+    let mut s = State::load(dir.path(), 10, false, false).unwrap();
+    register(&mut s, dir.path(), "first");
+    for (name, transport) in [("second", "agy"), ("third", "codex")] {
+        s.action(&json!({"op":"register","project":"demo","name":name,
+            "cwd":dir.path(),"transport":transport,"session":uuid()}))
+            .unwrap();
+    }
+    let old = s.action(&send()).unwrap();
+    let mut other = send();
+    other["key"] = json!("other");
+    other["recipient"] = json!("third");
+    let next = s.action(&other).unwrap();
+    for msg in [&old, &next] {
+        s.message_mut(msg["id"].as_str().unwrap()).unwrap()["created"] =
+            json!((Utc::now() - chrono::Duration::seconds(90)).to_rfc3339());
+    }
+    assert_eq!(s.auto_candidate(true).unwrap()["id"], next["id"]);
+    let hook = json!({"op":"agy-hook-next","name":"second","project":"demo",
+        "workspaces":[dir.path()],"session":old["route"]["session"]});
+    // Enroll with no eligible hook mail, then check that both deadline
+    // and age exclusions still hold for the automatic path.
+    let id = old["id"].as_str().unwrap();
+    s.message_mut(id).unwrap()["reply_deadline_at"] = json!(seconds() - 1.);
+    assert!(s.action(&hook).unwrap().is_null());
+    assert_eq!(s.auto_candidate(true).unwrap()["id"], next["id"]);
+    let m = s.message_mut(id).unwrap();
+    remove(m, "reply_deadline_at");
+    m["created"] = json!((Utc::now() - chrono::Duration::hours(1)).to_rfc3339());
+    assert_eq!(s.auto_candidate(true).unwrap()["id"], next["id"]);
 }

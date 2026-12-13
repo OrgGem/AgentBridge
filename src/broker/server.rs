@@ -615,7 +615,8 @@ fn maintenance(shared: Arc<Shared>) -> Result<()> {
 }
 fn auto_delivery(shared: Arc<Shared>, path: PathBuf) -> Result<()> {
     while !shared.stopping_after(Duration::from_secs(30))? {
-        let candidate = shared.lock()?.state.auto_candidate();
+        let sidecar_enabled = crate::adapters::agy_sidecar().is_some();
+        let candidate = shared.lock()?.state.auto_candidate(sidecar_enabled);
         if let Some(m) = candidate {
             let _ = crate::adapters::auto_deliver(&path, &m, &shared.instance);
         }
