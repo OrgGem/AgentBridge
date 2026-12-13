@@ -1,4 +1,5 @@
 //! Native client commands for Agent Bridge's broker protocol.
+mod agy_acp;
 pub(crate) mod archive;
 mod args;
 mod claude_archive;
@@ -278,6 +279,13 @@ fn ping(socket: &Path) -> Result<Value, String> {
 
 pub fn run(socket: &Path, cmd: Command) -> Result<i32, String> {
     let result = match cmd {
+        Command::AgyAcp(args) => {
+            // ACP reserves stdout exclusively for JSON-RPC frames.
+            return Ok(agy_acp::run(socket, args).unwrap_or_else(|e| {
+                eprintln!("Antigravity ACP: {e}");
+                1
+            }));
+        }
         Command::Register(args) => register(socket, args)?,
         Command::Ping => ping(socket)?,
         Command::Stop {

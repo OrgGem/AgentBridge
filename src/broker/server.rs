@@ -467,7 +467,7 @@ fn absolute(p: &Path) -> io::Result<PathBuf> {
 fn create_directory(p: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).recursive(true).create(p)
 }
-fn lock_file(p: &Path, conflict: &str) -> Result<File> {
+pub(crate) fn lock_file(p: &Path, conflict: &str) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -490,7 +490,7 @@ fn lock_file(p: &Path, conflict: &str) -> Result<File> {
     })?;
     Ok(f)
 }
-struct BoundSocket {
+pub(crate) struct BoundSocket {
     path: PathBuf,
     dev: u64,
     ino: u64,
@@ -504,7 +504,7 @@ impl Drop for BoundSocket {
         }
     }
 }
-fn bind(path: &Path) -> Result<(UnixListener, BoundSocket)> {
+pub(crate) fn bind(path: &Path) -> Result<(UnixListener, BoundSocket)> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             if !m.file_type().is_socket() {

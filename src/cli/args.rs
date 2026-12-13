@@ -145,6 +145,8 @@ pub enum Command {
         #[arg(long, default_value_t = 30.0)]
         timeout: f64,
     },
+    /// Run agy acp for an editor with live model control for one named route.
+    AgyAcp(super::agy_acp::Args),
     /// Read or change a registered participant's model.
     Model {
         name: String,

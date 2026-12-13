@@ -18,6 +18,7 @@ mod turn_errors;
 pub(crate) use inbox::python_json;
 pub(crate) use retention::offline_retention;
 pub use server::serve;
+pub(crate) use server::{bind, lock_file};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};

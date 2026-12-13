@@ -152,7 +152,7 @@ pub(super) fn read(route: &Value, timeout: Duration) -> Value {
     v
 }
 
-fn banned(policy: &Value, provider: &str, name: &str) -> bool {
+pub(super) fn banned(policy: &Value, provider: &str, name: &str) -> bool {
     let name = name.trim().to_lowercase();
     policy["deny"][provider].as_array().is_some_and(|a| {
         a.iter()
@@ -163,6 +163,10 @@ fn banned(policy: &Value, provider: &str, name: &str) -> bool {
 pub(crate) fn flagged(socket: &Path, route: &Value, timeout: Duration, policy: &Value) -> Value {
     let mut v = read(route, timeout);
     if route["transport"] == "agy"
+        && let Ok(live) = super::agy_acp::model(socket, route, None, timeout, policy)
+    {
+        v = live;
+    } else if route["transport"] == "agy"
         && route["project"].is_string()
         && route["name"].is_string()
         && let Ok(status) = wire::request(
@@ -206,13 +210,15 @@ pub(super) fn model(
                 "Model '{model}' is on the {provider} denylist; only a person edits that list"
             ));
         }
-        if !matches!(transport, "codex" | "claude" | "claude-peer") {
+        if !matches!(transport, "codex" | "claude" | "claude-peer" | "agy") {
             wire::output(
                 &json!({"error":format!("Live model switching is unavailable for {transport} routes"),"unsupported":true}),
             )?;
             return Ok(1);
         }
-        let changed = if transport == "codex" {
+        let changed = if transport == "agy" {
+            super::agy_acp::model(socket, route, Some(model), budget, &policy)
+        } else if transport == "codex" {
             adapters::codex_model(route, budget, Some(model))
         } else {
             super::claude_model::switch(socket, route, model, budget, &policy)
