@@ -4,6 +4,7 @@ mod http;
 mod modern;
 mod private;
 use private::Inbox;
+pub(crate) use private::agy_models::list as agy_models;
 
 use chrono::{SecondsFormat, Utc};
 use clap::Parser;

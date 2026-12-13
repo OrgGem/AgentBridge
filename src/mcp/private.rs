@@ -1,5 +1,5 @@
 //! Private stdio inbox. Identity and routes come from the operator's configuration and ledger.
-mod agy_models;
+pub(super) mod agy_models;
 mod discovery;
 mod worker;
 

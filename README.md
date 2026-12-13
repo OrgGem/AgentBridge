@@ -75,7 +75,7 @@ The next CLI `send` or `reply` result for the same sender route includes up to 2
 
 ## Rust runtime
 
-From a Unix checkout, run `cargo install --locked --path .` to install the native CLI, MCP server, deployment tool and provider hooks. The native broker and CLI exchange messages with the Python implementation. The Rust Antigravity adapter delivers through the app's configured PreInvocation hook. [Build, quickstart and adapter setup](skill/agent-bridge/references/rust.md)
+From a Unix checkout, run `cargo install --locked --path .` to install the native CLI, MCP server, deployment tool and provider hooks. The native broker and CLI exchange messages with the Python implementation. The Rust Antigravity adapter supports App conversation creation and archival, model changes in connected ACP editors, hook-based delivery and opt-in continuation after a provider timeout. [Build, quickstart and adapter setup](skill/agent-bridge/references/rust.md)
 
 ## Installation
 

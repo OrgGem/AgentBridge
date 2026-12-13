@@ -1,6 +1,7 @@
 //! The single-owner worker persists intent before each side effect. On restart it only
 //! observes in-flight operations. A new dispatch is possible only from the queued state.
 use super::*;
+use crate::adapters::{AgyProject, ConversationService};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::params;
 use std::sync::{
@@ -53,6 +54,14 @@ pub(super) fn agent(transport: &Value) -> Option<&'static str> {
         _ => None,
     }
 }
+fn agy_available(workspace: &Value) -> bool {
+    workspace["host"] != "ide"
+        && workspace["cwd"]
+            .as_str()
+            .is_some_and(|cwd| AgyProject::for_workspace(Path::new(cwd)).is_ok())
+        && ConversationService::connect(Duration::from_secs(5)).is_ok()
+}
+
 fn creation_provider(op: &Value) -> &str {
     op["agent_type"]
         .as_str()
@@ -147,7 +156,7 @@ impl Inbox {
                 let op: Value = serde_json::from_str(&row.map_err(|e| e.to_string())?)
                     .map_err(|_| "Invalid queued operation")?;
                 match op["kind"].as_str() {
-                    Some("session_create") if matches!(creation_provider(&op),"claude"|"codex") => (),
+                    Some("session_create") if matches!(creation_provider(&op),"claude"|"codex"|"agy") => (),
                     Some("message_send") if op["stage"] == "queued"
                         && op["backend_id"].is_null() && op["instance"].is_null()
                         && (op["destination"].is_null() || agent(&op["destination"]["transport"]).is_some()) => (),
@@ -348,6 +357,7 @@ impl Inbox {
         let project = &s["workspace"]["project"];
         let target = json!({"project":project,"name":s["route"],"session":sid,"transport":transport,"cwd":cwd});
         let sender = json!({"project":project,"name":s["sender"],"session":null,"transport":"realtime","cwd":cwd});
+        let registering = matches!(purpose, Purpose::RegisterNew);
         let mut agy_route = None;
         for expected in [&target, &sender] {
             match rows.iter().find(|r| r["name"] == expected["name"]) {
@@ -361,14 +371,24 @@ impl Inbox {
                     }
                 }
                 None if allow_missing
-                    && !((s["pinned"] == true || transport == "agy")
+                    && !((s["pinned"] == true || (transport == "agy" && !registering))
                         && expected["name"] == s["route"]) => {}
                 _ => return Err(BINDING_CONFLICT),
             }
         }
         let bound = s["pinned"] == true || s["registered"] == true;
         let status = match transport {
-            "agy" if s["pinned"] == true || s["discovered"] == true => {
+            "agy" if registering => {
+                // Recovery can re-register a confirmed, idle creation. It never
+                // submits another CreateConversation after a lost response.
+                let project = AgyProject::for_workspace(Path::new(cwd)).map_err(|_| OFFLINE)?;
+                let row = ConversationService::connect(Duration::from_secs(5))
+                    .and_then(|app| app.get(sid))
+                    .map_err(|_| OFFLINE)?;
+                project.verify(&row).map_err(|_| OFFLINE)?;
+                "unavailable"
+            }
+            "agy" if bound || s["discovered"] == true => {
                 let mut probe = target.clone();
                 probe["op"] = json!("agy-hook-status");
                 if self.rpc(&probe)?["registered"] != true {
@@ -478,7 +498,7 @@ impl Inbox {
         let creating = name == "bridge_session_create";
         let (payload, session, workspace, provider) = if creating {
             let (w, p) = self.workspace(args)?;
-            if !matches!(p.as_str(), "claude" | "codex") {
+            if !matches!(p.as_str(), "claude" | "codex" | "agy") {
                 return Err(OFFLINE);
             }
             if p == "claude" && args.get("model").is_some() {
@@ -519,6 +539,9 @@ impl Inbox {
         }
         self.live_instance()?;
         let dest = if creating {
+            if provider == "agy" && !agy_available(&workspace) {
+                return Err(OFFLINE);
+            }
             Value::Null
         } else {
             if session["registered"] != true && session["discovered"] != true {
@@ -811,7 +834,7 @@ impl Inbox {
         }
         if let Some(model) = op.get("model")
             && !self
-                .model_options(creation_provider(op), None)
+                .model_options(creation_provider(op), &w, None)
                 .is_ok_and(|v| {
                     v["models"]
                         .as_array()
@@ -825,7 +848,20 @@ impl Inbox {
             json!({"status":"running","stage":"create_intent","instance":instance}),
         )?;
         let cwd = Path::new(get_text(&w, "cwd")?);
-        let created = if creation_provider(op) == "codex" {
+        let created = if creation_provider(op) == "agy" {
+            match crate::sessions::open_agy(
+                &self.socket,
+                None,
+                cwd,
+                None,
+                op["model"].as_str(),
+                30.,
+            ) {
+                Ok(v) if v["uncertain"] == false && v["created"] == true => v,
+                Ok(_) => return self.fail(op, UNKNOWN, true),
+                Err(_) => return self.fail(op, OFFLINE, false),
+            }
+        } else if creation_provider(op) == "codex" {
             let opts = crate::sessions::Open {
                 provider: "codex".into(),
                 cwd: cwd.to_owned(),
@@ -1266,7 +1302,7 @@ impl Inbox {
         if registration {
             if op["kind"] != "session_create"
                 || !op["backend_session"].is_string()
-                || !matches!(creation_provider(&op), "claude" | "codex")
+                || !matches!(creation_provider(&op), "claude" | "codex" | "agy")
                 || self.config["workspaces"].get(get_text(&op, "alias")?) != op.get("workspace")
             {
                 return Err(BAD);
@@ -1320,15 +1356,30 @@ impl Inbox {
         self.operation_get(&json!({"operation_id":id}))
     }
 
-    fn model_options(&self, provider: &str, limit: Option<usize>) -> Result<Value, Fault> {
+    fn model_options(
+        &self,
+        provider: &str,
+        workspace: &Value,
+        limit: Option<usize>,
+    ) -> Result<Value, Fault> {
         if provider == "claude" {
             return Ok(json!({"supports_model_selection":false,"default_model":null,"models":[]}));
+        }
+        let dir = crate::admin::state(&self.socket, None).map_err(|_| "MODEL_UNAVAILABLE")?;
+        let policy = crate::admin::policy::load(&dir).map_err(|_| "MODEL_UNAVAILABLE")?;
+        if provider == "agy" {
+            let mut options = super::agy_models::list(
+                "agy",
+                Path::new(get_text(workspace, "cwd")?),
+                &policy,
+                Duration::from_secs(5),
+            )?;
+            options["supports_model_selection"] = json!(agy_available(workspace));
+            return Ok(options);
         }
         if provider != "codex" {
             return Err("MODEL_UNAVAILABLE");
         }
-        let dir = crate::admin::state(&self.socket, None).map_err(|_| "MODEL_UNAVAILABLE")?;
-        let policy = crate::admin::policy::load(&dir).map_err(|_| "MODEL_UNAVAILABLE")?;
         let rows = crate::adapters::codex_models(None, Duration::from_secs(5))
             .map_err(|_| "MODEL_UNAVAILABLE")?;
         if rows.len() > 10000 {
@@ -1396,20 +1447,7 @@ impl Inbox {
             "bridge_sessions_list" => self.list_sessions(args),
             "bridge_models_list" => {
                 let (workspace, kind) = self.workspace(args)?;
-                let mut result = if kind == "agy" {
-                    let dir =
-                        crate::admin::state(&self.socket, None).map_err(|_| "MODEL_UNAVAILABLE")?;
-                    let policy =
-                        crate::admin::policy::load(&dir).map_err(|_| "MODEL_UNAVAILABLE")?;
-                    super::agy_models::list(
-                        "agy",
-                        Path::new(get_text(workspace, "cwd")?),
-                        &policy,
-                        Duration::from_secs(5),
-                    )?
-                } else {
-                    self.model_options(&kind, Some(200))?
-                };
+                let mut result = self.model_options(&kind, workspace, Some(200))?;
                 result["agent_type"] = json!(kind);
                 result["workspace_alias"] = args["workspace_alias"].clone();
                 Ok(result)

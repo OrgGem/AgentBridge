@@ -41,7 +41,34 @@ The default socket for both implementations is `~/.local/share/agent-bridge/brid
 | Codex / ChatGPT Desktop | The adapter negotiates support for untrusted tool output with the owner of the exact thread. The macOS queue fallback checks the signed CLI and queue owner and uses an ID-only notification. New native Codex sessions inherit the host's permission settings. Archiving supports a guarded self-archive queue, a direct operation or an operator handoff. |
 | Antigravity App / IDE | The official `PreInvocation` hook delivers at the next invocation. An opt-in App sidecar can notify an enrolled conversation immediately. |
 
-### Configure Antigravity
+### Create and archive Antigravity App conversations
+
+Antigravity App introduced the [Conversation Management API](https://antigravity.google/docs/changelog/) in v2.35. The contract used here comes from the App v2.40 bundled `conversations` skill. Run these commands in a shell launched by the App for the selected local project. The App supplies `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` and, within a project, `ANTIGRAVITY_PROJECT_ID`. Leave authorization in that shell. The client accepts only a local loopback address and disables proxies, redirects and retries.
+
+The App identifies a project and environment by ID. Set `AGENT_BRIDGE_AGY_PROJECT_CWD` to the absolute workspace path for this pair. The example assumes the current directory is the project workspace and uses the default environment. For a different environment, also set `AGENT_BRIDGE_AGY_ENVIRONMENT_ID` to its App ID. Choose one of the following creation commands. Each creates a separate empty conversation.
+
+```sh
+export AGENT_BRIDGE_AGY_PROJECT_CWD="$PWD"
+
+# Create a conversation and print its UUID.
+agent-bridge open --provider agy --cwd "$PWD" --title "Review" --model pro
+
+# Create a conversation and register it with the running broker.
+agent-bridge register editor --project demo --transport agy --new --cwd "$PWD" --title "Review"
+```
+
+The client omits the initial prompt and reads the returned UUID back with `GetConversation`. It checks the project, any explicitly selected environment and the idle state before registering. Model selection uses `--model`, then the owner's `defaults.agy`, then the API default `flash`. With an Antigravity denylist, use an allowed exact model ID from the CLI catalog. An uncertain result calls for inspecting the App before making another request.
+
+Archive an idle conversation by its registered name, or use an exact UUID for an unregistered conversation.
+
+```sh
+agent-bridge close editor --project demo --archive --no-retro "No findings"
+agent-bridge close --archive --provider agy --session SESSION_UUID
+```
+
+Both forms require a running Rust broker. The broker verifies the routing snapshot and rejects conflicting registrations, active channels and in-flight deliveries. If supplied, `--state-dir` must identify the broker's state directory. The App receives a partial update of `annotations.archived`. The CLI reads it back before removing a route or cleaning up correspondence. A lost write response leaves cleanup pending. Inspect the exact conversation in the App before taking further action.
+
+### Configure Antigravity hooks
 
 Register the exact Antigravity conversation and workspace. Use the value returned by the host for `SESSION_UUID`.
 
@@ -68,6 +95,50 @@ Add the following named entry to the workspace's `.agents/hooks.json`. Use the i
 After registration, the first matching invocation enrolls the receiver with the running Rust broker. The hook verifies the provider's conversation ID and workspace, claims at most one pending message and emits a fixed retrieval notice. `agent-bridge receive-agy ID --session SESSION_UUID` returns the peer text as tool output. The result identifies its provenance and authorization. The broker checks the session UUID against the pinned route at retrieval. [Antigravity hook contract](https://antigravity.google/docs/hooks/#preinvocation)
 
 The hook skips requests that have passed their reply deadline. Other pending mail stays eligible. The broker checks the deadline again when the hook claims the message.
+
+#### Observe failed turns and allow one continuation
+
+Start the broker with `serve --agy-failure-interval 10` to enable observation. Zero disables it by default. Use the following workspace hook entry in place of the single hook above. `--by-session` resolves a unique registered conversation in the specified project and verifies the workspace. It works with MCP-generated route names. To limit the hooks to one named route, replace `--by-session` with `--name editor` on both commands.
+
+```json
+{
+  "agent-bridge-peer-mail": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "agent-bridge-agy-hook --project demo --by-session",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agent-bridge-agy-hook --project demo --by-session --continue-on-timeout",
+        "timeout": 30
+      }
+    ]
+  }
+}
+```
+
+Remove `--continue-on-timeout` for notifications alone. The [Stop hook](https://antigravity.google/docs/hooks/#stop) reports fully idle errors to the broker. Only the HTTP/2 response-header timeout on an initial execution can request a continuation. It requires matching invocation metadata, unchanged input and a durable reservation. The delay is the greater of the observation interval and the first provider backoff (15 seconds by default). A delay above 20 seconds permits only notifications. New input cancels a pending continuation. The hook never resubmits the original message. Only a later matching Stop event confirms the outcome.
+
+#### Switch models in an ACP editor
+
+Start the broker in a private socket directory. Configure the editor's [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/) server to launch the following command, using the installed absolute binary path if needed.
+
+```sh
+agent-bridge agy-acp --project demo --name editor -- --process-per-session
+```
+
+The editor opens or loads its own session through this command. Register that exact ACP session UUID and workspace using the registration example above. While the session is idle, read or set its model.
+
+```sh
+agent-bridge model editor --project demo
+agent-bridge model editor --project demo --set MODEL_ID
+```
+
+The relay uses the editor's live model selector, checks the selected ID and label against the owner denylist and verifies the returned selection. A lost response never triggers another change. Native App and Antigravity IDE conversations cannot be loaded through ACP. Use the model picker in those hosts. The next `PreInvocation` records the observed model.
 
 #### Immediate delivery from an App sidecar
 
@@ -105,6 +176,8 @@ If the result is `pending_self_archive`, inspect the returned `finish_command`. 
 
 Configure a stdio client to launch `agent-bridge-mcp`. Pass `--socket PATH` for a custom socket. The default profile exposes `bridge_status`. `--phase1-config FILE` selects the private, single-owner stdio profile and its scoped tools. The server supports MCP 2025-11-25, 2025-06-18 and 2025-03-26. The private stdio profile also supports opt-in 2026-07-28 metadata, cancellation and Events. Event subscriptions use macOS Keychain. The private owner configuration, ledger and workspace aliases are described in the MCP reference. [MCP reference](remote-mcp.md)
 
+For `bridge_session_create` with `agent_type` set to `agy`, launch the private MCP server in the same App project environment described above. The approved workspace must match `AGENT_BRIDGE_AGY_PROJECT_CWD` and use the desktop host. Select an optional exact model ID from `bridge_models_list`. Use the same idempotency key when checking an earlier request. Creation returns an opaque session handle. Configure the workspace hook with `--by-session` and let the first invocation enroll before sending mail.
+
 In the private profile, `bridge_sessions_list` can discover multiple Antigravity conversations in an authorized workspace. Discovery skips a conversation if more than one eligible name refers to its UUID. Use its opaque `agent_session_id` with `bridge_message_send` after the hook enrolls. The bridge verifies the project, workspace and existing recipient route, and registers only a return address. Hook enrollment does not reveal whether the app is idle, so the list can still show `unavailable`. Check `bridge_operation_get` for the matching reply. Delivery alone does not complete the operation.
 
 For a local status endpoint, run `agent-bridge-mcp --http 3000`. The listener binds to `127.0.0.1` and reports the URL ending in `/mcp`.
@@ -122,7 +195,7 @@ The deployment tool builds the locked Rust binaries, moves the selected componen
 
 ## Provider coverage
 
-The Antigravity hook records the workspace and last observed model. Its public CLI supplies session and usage inventory. Private MCP also lists the signed-in CLI account’s model IDs using `agy --output-format json models`. Native creation and archival of Antigravity UI sessions, live model changes and failed-turn resumption remain unavailable. The tests use simulated desktop providers and an isolated model catalog.
+The Antigravity hook records the workspace and last observed model. Its public CLI supplies session and usage inventory. Private MCP also lists the signed-in CLI account’s model IDs using `agy --output-format json models`. The App API handles creation and archival. Live model selection requires a connected ACP editor. Failed-turn observation and continuation require the documented hook events. The tests use simulated desktop providers and an isolated model catalog.
 
 ## Verification
 

@@ -6,7 +6,7 @@ use std::process::Command;
 
 const ERROR: &str = "MODEL_UNAVAILABLE";
 
-pub(super) fn list(
+pub(crate) fn list(
     executable: &str,
     cwd: &Path,
     policy: &Value,

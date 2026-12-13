@@ -33,6 +33,14 @@ impl State {
         Ok(route.clone())
     }
     pub(super) fn require_open(&self, r: &Value) -> Result<()> {
+        if r["transport"] == "agy"
+            && r["session"]
+                .as_str()
+                .and_then(|sid| self.agy_archives.get(sid))
+                .is_some_and(|(_, until)| *until > Instant::now())
+        {
+            return Err("Antigravity archive in progress".into());
+        }
         if r["transport"] == "codex"
             && self.routes.endpoints.iter().any(|e| {
                 e.get("closing").is_some()

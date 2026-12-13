@@ -56,7 +56,7 @@ fn register(socket: &Path, mut args: args::Register) -> Result<Value, String> {
                     args.executable.as_deref(),
                 );
             }
-            "claude-peer" => {
+            "claude-peer" | "agy" => {
                 for label in [&args.name, &args.project] {
                     if !label.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
                         || !label.bytes().all(|b| {
@@ -74,16 +74,36 @@ fn register(socket: &Path, mut args: args::Register) -> Result<Value, String> {
                 if rows.iter().any(|r| r["name"] == args.name) {
                     return Err("Route name is already in use; use a different name".into());
                 }
-                let opened = crate::sessions::open_claude(
-                    socket,
-                    args.state_dir.as_deref(),
-                    workdir,
-                    args.title.as_deref(),
-                    args.model.as_deref(),
-                    &args.host,
-                    args.ide.as_deref(),
-                    args.timeout,
-                )?;
+                let opened = if args.transport == "agy" {
+                    if args.host != "desktop" || args.ide.is_some() {
+                        return Err(
+                            "New Antigravity conversations require the App desktop host".into()
+                        );
+                    }
+                    let result = crate::sessions::open_agy(
+                        socket,
+                        args.state_dir.as_deref(),
+                        workdir,
+                        args.title.as_deref(),
+                        args.model.as_deref(),
+                        args.timeout,
+                    )?;
+                    if !result["error"].is_null() {
+                        return Ok(result);
+                    }
+                    result
+                } else {
+                    crate::sessions::open_claude(
+                        socket,
+                        args.state_dir.as_deref(),
+                        workdir,
+                        args.title.as_deref(),
+                        args.model.as_deref(),
+                        &args.host,
+                        args.ide.as_deref(),
+                        args.timeout,
+                    )?
+                };
                 args.session = Some(
                     opened["session"]["id"]
                         .as_str()
@@ -100,7 +120,6 @@ fn register(socket: &Path, mut args: args::Register) -> Result<Value, String> {
                 );
                 observation = Some(opened);
             }
-            "agy" => return Err("The installed Antigravity hook cannot create a Desktop or IDE session. Open one in Antigravity and register its exact UUID and workspace.".into()),
             _ => return Err("The selected transport does not support new sessions".into()),
         }
     }

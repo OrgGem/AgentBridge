@@ -1,3 +1,5 @@
+mod agy_archive;
+
 use super::{models, rpc, transcripts};
 use crate::{admin, wire};
 use clap::Args;
@@ -270,9 +272,7 @@ pub(super) fn close(socket: &Path, args: Close) -> Result<i32, String> {
         && args.archive
         && args.session.is_some()
     {
-        Uuid::parse_str(args.session.as_deref().unwrap())
-            .map_err(|_| "Invalid Antigravity session UUID")?;
-        return Err("The Antigravity hook cannot archive a Desktop or IDE session. Archive the exact conversation in Antigravity.".into());
+        return agy_archive::without_route(socket, &args, timeout);
     }
     let name = args
         .name
@@ -375,7 +375,7 @@ pub(super) fn close(socket: &Path, args: Close) -> Result<i32, String> {
     };
     let retro =
         admin::retro::prepare_close(socket, &registered, &options, reading["model"].as_str())?;
-    if args.archive && transport != "claude-peer" {
+    if args.archive && !matches!(transport, "claude-peer" | "agy") {
         let directory = admin::state(socket, args.state_dir.clone())?;
         let mut result = super::archive::close::start(
             socket,
@@ -456,6 +456,9 @@ pub(super) fn close(socket: &Path, args: Close) -> Result<i32, String> {
                     .ok_or("Invalid Claude close result")?
                     .clone(),
             );
+        }
+        "agy" if args.archive => {
+            agy_archive::run(socket, &args, timeout, Some(&registered), &mut result)?;
         }
         "agy" => {
             // The public CLI reports an open App/CLI database as active, even

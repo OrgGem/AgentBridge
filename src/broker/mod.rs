@@ -1,5 +1,6 @@
 //! Broker state is accessed under the server's mutex. A mutating request commits
 //! its private checkpoint before readers or subscribers can observe the change.
+mod agy_archive;
 mod agy_hook;
 mod archive;
 mod checkpoint;
@@ -155,6 +156,7 @@ pub(super) struct State {
     pub(super) subscribers: Vec<Value>,
     stops: stops::Stops,
     agy_hooks: agy_hook::Hooks,
+    agy_archives: HashMap<String, (String, Instant)>,
     route_epoch: u64,
     diagnostics: HashMap<(String, String), turn_errors::Observation>,
     directory: PathBuf,
@@ -180,6 +182,7 @@ impl State {
         let mut state = Self {
             stops: Default::default(),
             agy_hooks: Default::default(),
+            agy_archives: Default::default(),
             route_epoch: 0,
             diagnostics: HashMap::new(),
             instance: uuid(),
@@ -336,6 +339,9 @@ impl State {
             "codex-pretool-offer-claim" | "codex-pretool-offer" => return self.pretool(op, a),
             "codex-stop" | "codex-stop-claim" | "codex-stop-finish" => {
                 return self.stop_action(op, a);
+            }
+            "agy-archive-reserve" | "agy-archive-check" | "agy-archive-release" => {
+                return self.agy_archive_guard(op, a);
             }
             "ping" => return Ok(self.ping()),
             "routes" | "channels" | "inbox" => return self.list(op, a),

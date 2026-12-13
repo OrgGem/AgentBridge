@@ -336,6 +336,23 @@ pub(super) fn load_routes(dir: &Path) -> Result<Routes> {
     }
     Ok(saved)
 }
+// Unlike startup restore, this preflight must never repair or drop a route.
+pub(super) fn confirm_routes(dir: &Path, live: &Routes) -> Result<()> {
+    secure_directory(dir)?;
+    match read(&dir.join("routes.json"), ROUTE_MAX)? {
+        Some(v)
+            if v["version"].as_u64().is_some_and(|n| (1..=7).contains(&n))
+                && v["endpoints"].as_array() == Some(&live.endpoints)
+                && v["channels"].as_array() == Some(&live.channels) =>
+        {
+            Ok(())
+        }
+        // A new broker creates the lock before the first route is written.
+        None if live == &Routes::default() && dir.join("routes.lock").is_file() => Ok(()),
+        _ => Err("Routing snapshot is missing or differs from live routes".into()),
+    }
+}
+
 pub(super) fn save_routes(dir: &Path, r: &Routes) -> Result<()> {
     let version = r
         .endpoints

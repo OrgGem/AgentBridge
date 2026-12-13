@@ -1,4 +1,6 @@
 //! Read session metadata through the vendors' local CLIs.
+mod agy;
+pub(crate) use agy::open_agy;
 pub(crate) mod codex;
 mod open;
 pub use open::{Open, open_claude, open_codex_registered};
@@ -338,13 +340,25 @@ pub fn run(socket: &Path, command: Command) -> Result<i32, String> {
                         opts.timeout,
                     )?
                 }
-                "claude" => {
+                "agy" if !opts.new && opts.project.is_none() && opts.register.is_none() => {
+                    if opts.host != "desktop" || opts.ide.is_some() {
+                        return Err(
+                            "New Antigravity conversations require the App desktop host".into()
+                        );
+                    }
+                    open_agy(
+                        socket,
+                        opts.state_dir.as_deref(),
+                        &opts.cwd,
+                        opts.title.as_deref(),
+                        opts.model.as_deref(),
+                        opts.timeout,
+                    )?
+                }
+                _ => {
                     return Err(
                         "--register, --project and --new on open apply only to Codex".into(),
                     );
-                }
-                _ => {
-                    return Err("The Antigravity CLI does not expose a verified desktop session creation endpoint".into());
                 }
             };
             wire::output(&result)?;

@@ -70,3 +70,33 @@ fn mcp_sends_to_the_enrolled_antigravity_route() {
         .expect("Python 3.10+ is required for the isolated Antigravity fixture");
     assert!(status.success(), "Antigravity MCP fixture failed");
 }
+
+#[test]
+fn antigravity_archive_requires_a_guard_and_confirmed_readback() {
+    let status = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_agy_archive.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_agent-bridge"))
+        .status()
+        .expect("Python 3.10+ is required for the isolated Antigravity archive fixture");
+    assert!(status.success(), "Antigravity archive fixture failed");
+}
+
+#[test]
+fn antigravity_app_creation_and_mcp_replay() {
+    let status = std::process::Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native_agy_create.py"
+        ))
+        .args([
+            env!("CARGO_BIN_EXE_agent-bridge"),
+            env!("CARGO_BIN_EXE_agent-bridge-mcp"),
+            env!("CARGO_BIN_EXE_agent-bridge-agy-hook"),
+        ])
+        .status()
+        .expect("Python 3.10+ is required for the isolated App fixture");
+    assert!(status.success(), "Antigravity creation fixture failed");
+}

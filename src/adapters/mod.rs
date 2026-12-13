@@ -1,4 +1,6 @@
 //! Transports for correspondence addressed to a registered local session.
+mod conversations;
+pub(crate) use conversations::{ConversationService, Project as AgyProject};
 mod agy;
 mod claim;
 mod claude;
