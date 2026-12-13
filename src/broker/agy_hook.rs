@@ -1,5 +1,6 @@
 //! Opt-in Antigravity PreInvocation delivery. Only the recipient hook can claim
 //! a message here. The model reads the body separately as peer tool output.
+mod stop;
 use super::*;
 use std::time::Duration;
 
@@ -8,10 +9,13 @@ struct Seen {
     at: Instant,
     model: Option<String>,
     observed_at: String,
+    turn: Option<stop::Turn>,
+    attempt: Option<stop::Attempt>,
 }
 #[derive(Default)]
 pub(super) struct Hooks {
     routes: HashMap<(String, String), Seen>,
+    pub(super) failure_delay: Option<u64>,
 }
 
 const ENROLLMENT_TTL: Duration = Duration::from_secs(86400);
@@ -143,9 +147,22 @@ impl State {
             };
             return Ok(json!({"message":public(m),"marked_received":marked}));
         }
-        let name = ident(req(a, "name")?)?;
         let project = ident(req(a, "project")?)?;
-        let route = self.route(project, Some(name), None)?;
+        let name = if a["by_session"] == true && a["name"].is_null() {
+            // MCP-created names are opaque. Resolve only one exact endpoint
+            // under the same broker lock used for the subsequent claim.
+            let mut matches = self.routes.endpoints.iter().filter(|r| {
+                r["project"] == project && r["transport"] == "agy" && r["session"] == sid
+            });
+            let row = matches.next().ok_or("No matching Antigravity route")?;
+            if matches.next().is_some() {
+                return Err("Ambiguous Antigravity route".into());
+            }
+            req(row, "name")?.to_owned()
+        } else {
+            ident(req(a, "name")?)?.to_owned()
+        };
+        let route = self.route(project, Some(&name), None)?;
         if route["transport"] != "agy"
             || route["session"] != sid
             || !a["workspaces"].as_array().is_some_and(|paths| {
@@ -156,7 +173,14 @@ impl State {
                 "Hook does not match the registered Antigravity session and workspace".into(),
             );
         }
-        let key = (project.to_owned(), name.to_owned());
+        let key = (project.to_owned(), name);
+        if op == "agy-hook-stop" || op == "agy-hook-reserve" {
+            return self.agy_stop(op, a, &key, &route);
+        }
+        let turn = self
+            .agy_hooks
+            .failure_delay
+            .and_then(|_| stop::Turn::new(self, &route, a));
         let hooks = &mut self.agy_hooks.routes;
         if hooks.len() >= 256
             && !hooks.contains_key(&key)
@@ -167,9 +191,15 @@ impl State {
         {
             hooks.remove(&oldest);
         }
+        let attempt = hooks
+            .get_mut(&key)
+            .filter(|seen| seen.route == route)
+            .and_then(|seen| seen.attempt.take());
         hooks.insert(
             key,
             Seen {
+                turn,
+                attempt,
                 route: route.clone(),
                 at: Instant::now(),
                 observed_at: now(),
@@ -179,6 +209,9 @@ impl State {
                     .map(str::to_owned),
             },
         );
+        // A local failure receipt is for the operator, never a new task
+        // or a reason to wake a conversation.
+        let notices = self.provider_ids();
         let current = seconds();
         let Some(id) = self
             .mail
@@ -186,6 +219,9 @@ impl State {
             .values()
             .find(|m| {
                 m["state"] == "pending"
+                    && !(m["return_route"]["session"] == sid
+                        && m["return_route"]["transport"] == "agy"
+                        && m["id"].as_str().is_some_and(|id| notices.contains(id)))
                     && m.get("close_request").is_none()
                     && m["body_expired"] != true
                     && !expired(m, current)

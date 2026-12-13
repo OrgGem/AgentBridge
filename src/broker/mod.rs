@@ -328,7 +328,8 @@ impl State {
     pub(super) fn action(&mut self, a: &Value) -> Result<Value> {
         let op = req(a, "op")?;
         match op {
-            "agy-hook-sessions" | "agy-hook-status" | "agy-hook-next" | "agy-hook-read" => {
+            "agy-hook-sessions" | "agy-hook-status" | "agy-hook-next" | "agy-hook-read"
+            | "agy-hook-stop" | "agy-hook-reserve" => {
                 return self.agy_hook_action(op, a);
             }
             "codex-pretool-offer-claim" | "codex-pretool-offer" => return self.pretool(op, a),

@@ -51,7 +51,7 @@ struct Options {
     /// Seconds between observations of registered Codex sessions (0 disables observation)
     #[arg(long, default_value_t = 10)]
     codex_failure_interval: u64,
-    /// Registered Antigravity session observer interval (0 disables observation)
+    /// Antigravity Stop hook observation and minimum continuation delay in seconds (0 disables)
     #[arg(long, default_value_t = 0)]
     agy_failure_interval: u64,
     #[arg(long)]
@@ -685,12 +685,6 @@ pub fn serve(socket: &Path, args: &[String]) -> Result<()> {
         options.provider_retry_backoff.as_deref(),
         options.provider_retry_cap,
     )?;
-    if options.agy_failure_interval > 0 {
-        return Err(
-            "Antigravity's public conversation inventory does not expose terminal turn failures"
-                .into(),
-        );
-    }
     let path = absolute(socket).map_err(|e| e.to_string())?;
     create_directory(
         path.parent()
@@ -724,6 +718,9 @@ pub fn serve(socket: &Path, args: &[String]) -> Result<()> {
         options.retention_prepare,
     )?;
     state.stops.socket = Some(path.clone());
+    if options.agy_failure_interval != 0 {
+        state.agy_hooks.failure_delay = Some(options.agy_failure_interval.max(policy.backoff[0]));
+    }
     let shared = Arc::new(Shared {
         instance: state.instance.clone(),
         committed_ping: Mutex::new(state.ping()),
